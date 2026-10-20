@@ -243,7 +243,7 @@ async function openBrowser() {
     headless: HEADLESS,
     userDataDir: PROFILE,
     defaultViewport: null,
-    args: ['--window-size=1440,1000', '--window-position=60,60', '--lang=en-US', '--no-first-run', '--no-default-browser-check'],
+    args: ['--window-size=1440,1000', '--window-position=60,60', '--lang=en-US', '--no-first-run', '--no-default-browser-check', '--hide-crash-restore-bubble'],
   });
   page = (await browser.pages())[0] || (await browser.newPage());
   log(`chrome ready (profile ${PROFILE})`);

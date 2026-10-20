@@ -11,7 +11,7 @@
  * so real Google grids can be labelled later and used as a benchmark.
  *
  *   LLM_CAPTCHA=1                    enable (wired in puppeteer_worker.js)
- *   LLM_CAPTCHA_MODEL=qwen3-vl:8b-instruct
+ *   LLM_CAPTCHA_MODEL=qwen2.5vl:7b
  *   OLLAMA_URL=http://127.0.0.1:11434
  *   LLM_CAPTCHA_ROUNDS=2             rounds the model solves before a human
  *   LLM_CAPTCHA_ARCHIVE=1
@@ -19,7 +19,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const MODEL = process.env.LLM_CAPTCHA_MODEL || 'qwen3-vl:8b-instruct';
+const MODEL = process.env.LLM_CAPTCHA_MODEL || 'qwen2.5vl:7b';
 const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/$/, '');
 const MAX_LLM_ROUNDS = parseInt(process.env.LLM_CAPTCHA_ROUNDS || '2', 10);
 const ARCHIVE = !['0', 'false', 'no', 'off'].includes(String(process.env.LLM_CAPTCHA_ARCHIVE || '1').toLowerCase());

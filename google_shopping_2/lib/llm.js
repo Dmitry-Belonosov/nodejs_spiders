@@ -3,7 +3,7 @@
  * on 16 GB only one 8B model fits next to Chrome.
  */
 const OLLAMA_URL = (process.env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/$/, '');
-const MODEL = process.env.LLM_MODEL || 'qwen3-vl:8b-instruct';
+const MODEL = process.env.LLM_MODEL || 'qwen2.5vl:7b';
 
 /**
  * chat({ prompt, images: [base64], format: jsonSchema, numPredict }) → string
