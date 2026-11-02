@@ -1,0 +1,5 @@
+{
+  "env": { "HEADLESS": "0", "PARALLEL_SITES": "4", "PILOT": "1" },
+  "profileGlobs": [],
+  "statusPath": "/status"
+}
