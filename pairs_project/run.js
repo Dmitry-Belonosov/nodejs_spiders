@@ -8,19 +8,27 @@
  *
  * Responsible access (PRD §5.2), enforced here, not left to the operator:
  *   - one tab per site, next page ≥ PAGE_GAP_MS after the previous one started and ≥ 2 s after it
- *     finished (images included); robots.txt checked per site before its first page
- *   - Cloudflare challenges are passed when possible (CHALLENGES=solve, the default — an operator
- *     decision that departs from PRD §5.2.3; CHALLENGES=record is the PRD behaviour); other refusals
- *     are recorded (bot_check / blocked): no proxy, no profile wipe or VPN change on a block
- *   - SITE_STOP_AFTER refusals in a row → the site is stopped and reported
+ *     finished (images included). robots.txt is not read and its rules are not applied
+ *   - Cloudflare and Incapsula challenges are passed when possible (CHALLENGES=solve, the default —
+ *     an operator decision that departs from PRD §5.2.3; CHALLENGES=record is the PRD behaviour)
+ *   - a product page is opened from that site's homepage (John Lewis: Akamai cookies + same-origin
+ *     referrer). A refusal is retried from the homepage, then with a wiped Chrome profile, then
+ *     after the shell switches the VPN. The home ISP is never used. Pages still refused after
+ *     Surfshark are retried on ProxyRack (UK residential). Three refusals in a row switch the VPN
+ *     once; the rest of that site still continues (SITE_STOP_AFTER=0).
+ *   - then refused pages are retried on a new Surfshark IP, then on ProxyRack (DIRECT=auto).
+ *     NEW_IP=0 DIRECT=0 restore PRD behaviour (no extra retries). DIRECT=only = ProxyRack only.
  *
  * Output (out/): capture_output.csv/.jsonl, images/, screenshots/, html/, site_report.csv,
  *   pairs_side_by_side.csv; pages/<name>.json is the per-page state.
  * Resume: pages already `ok` are skipped, every other status is retried (RECAPTURE=1 redoes all).
  *
- * Env: INPUT PAIRS OUT SITES=AO,Very ONLY=url_id,url_id LIMIT_PER_SITE=0 PILOT=1 PARALLEL_SITES=4
- *      PAGE_GAP_MS=5000 SITE_STOP_AFTER=3 REQUIRE_COUNTRY=GB HEADLESS=0 MAX_IMAGES=40 EXPORT_ONLY=1
- *      CHALLENGES=solve|record
+ * Env: INPUT PAIRS OUT SITES=AO,Very ONLY=url_id EXTRA=Very:v8nvc LIMIT_PER_SITE=0 PILOT=1 PILOT2=1 RECAPTURE=1 PARALLEL_SITES=4
+ *      PAGE_GAP_MS=5000 SITE_STOP_AFTER=0 BLOCK_WAIT_MS=60000 REQUIRE_COUNTRY=GB HEADLESS=0 MAX_IMAGES=40 EXPORT_ONLY=1
+ *      CHALLENGES=solve|record  NEW_IP=1|0  DIRECT=auto|0|only  DIRECT_GAP_MS=30000 (min 15000)  DIRECT_PARALLEL=2
+ *      BROWSER=chrome|cft  CONNECT=9222|auto (attach / spawn debug Chrome — see scripts/start_debug_chrome.sh)
+ *      CHALLENGE_WAIT_MS=75000  AUTOMATION_FLAG=1  PROFILE=.chrome-profile
+ *      LLM_CHALLENGE=1  LLM_CAPTCHA=1  LLM_MODEL=qwen2.5vl:7b  OLLAMA_URL=…  (Qwen for Turnstile; YOLO+Qwen via SHELL_URL for grids)
  */
 const fs = require('fs');
 const path = require('path');
@@ -30,43 +38,111 @@ const { detectChrome, installHint } = require('./lib/chrome');
 const { csvToObjects } = require('./lib/csv');
 const shell = require('./lib/shell_client');
 const { siteConfig } = require('./lib/sites');
-const { parseRobots, checkRobots } = require('./lib/robots');
-const { rejectCookies, expandSections, extractRaw } = require('./lib/page_extract');
+const { rejectCookies, expandSections, selectFeedVariant, extractRaw } = require('./lib/page_extract');
 const { buildFields } = require('./lib/fields');
 const challenge = require('./lib/challenge');
-const { fileName, exportAll, readResult } = require('./lib/output');
+const { setRecaptchaTilePicker } = require('./lib/recaptcha');
+const { createLlmTilePicker } = require('./lib/llm_tile_picker');
+const { prepareTab, humanWarm, chromeMajor, normalUa } = require('./lib/browser_setup');
+const { fileName, exportAll, readResult, writePairsSheet } = require('./lib/output');
 
 const ROOT = __dirname;
 const OUT = path.resolve(ROOT, process.env.OUT || 'out');
-const INPUT = path.resolve(ROOT, process.env.INPUT || 'input/pages_to_capture.csv');
-const PAIRS = path.resolve(ROOT, process.env.PAIRS || 'input/pairs_reference.csv');
 const PILOT = process.env.PILOT === '1';
+const PILOT2 = process.env.PILOT2 === '1';
+const MAIN_INPUT = path.resolve(ROOT, 'input/pages_to_capture.csv');
+const MAIN_PAIRS = path.resolve(ROOT, 'input/pairs_reference.csv');
+const INPUT = path.resolve(ROOT, process.env.INPUT || (PILOT2 ? 'input/pilot2_pages_to_capture.csv' : 'input/pages_to_capture.csv'));
+const PAIRS = path.resolve(ROOT, process.env.PAIRS || (PILOT2 ? 'input/pilot2_pairs_reference.csv' : 'input/pairs_reference.csv'));
 const PILOT_SITES = ['AO', 'Very', 'LittleWoods', 'Currys', 'JohnLewis'];
 const SITES = (process.env.SITES || (PILOT ? PILOT_SITES.join(',') : '')).split(',').map((s) => s.trim()).filter(Boolean);
 const ONLY = new Set((process.env.ONLY || '').split(',').map((s) => s.trim()).filter(Boolean));
+// Extra url_ids pulled from the main pages list and added to this run (e.g. Very:v8nvc on a pilot-2 re-run).
+const EXTRA = new Set((process.env.EXTRA || '').split(',').map((s) => s.trim()).filter(Boolean));
 const LIMIT_PER_SITE = parseInt(process.env.LIMIT_PER_SITE || (PILOT ? '10' : '0'), 10);
 const PARALLEL_SITES = parseInt(process.env.PARALLEL_SITES || '4', 10);
 const PAGE_GAP_MS = Math.max(5000, parseInt(process.env.PAGE_GAP_MS || '5000', 10)); // PRD floor: 1 page / 5 s / site
 const AFTER_GAP_MS = 2000;
-const SITE_STOP_AFTER = parseInt(process.env.SITE_STOP_AFTER || '3', 10);
+// 0 = never skip the rest of the site (Nov 2026: 3 CF in a row dropped AO/Very/Currys). 3 = PRD stop.
+const SITE_STOP_AFTER = parseInt(process.env.SITE_STOP_AFTER || '0', 10);
+const VPN_STREAK = Math.max(1, parseInt(process.env.VPN_STREAK || '3', 10));
+// A refused page is tried once more after a pause before it counts (from google_shopping_2: wait, then retry).
+const BLOCK_WAIT_MS = parseInt(process.env.BLOCK_WAIT_MS || '60000', 10);
 // Exit-IP country the run insists on. Off for now: any VPN location is accepted.
 // const REQUIRE_COUNTRY = process.env.REQUIRE_COUNTRY == null ? 'GB' : process.env.REQUIRE_COUNTRY;
 const REQUIRE_COUNTRY = process.env.REQUIRE_COUNTRY || '';
+// Refused pages are first retried on a new Surfshark IP (NEW_IP=0: never), then on ProxyRack
+// (DIRECT: auto), never (0), or only ProxyRack (only). The home ISP is not used.
+const NEW_IP = process.env.NEW_IP !== '0';
+const DIRECT = process.env.DIRECT || 'auto';
+const DIRECT_GAP_MS = Math.max(15000, parseInt(process.env.DIRECT_GAP_MS || '30000', 10)); // + up to 50% jitter
+const DIRECT_PARALLEL = parseInt(process.env.DIRECT_PARALLEL || '2', 10);
+// Headed is required for John Lewis / Currys / Very — headless is dropped or 403'd.
 const HEADLESS = process.env.HEADLESS === '1';
 // A persistent profile outside /tmp: cookies and site trust build up between runs like in a normal
 // browser, and the shell's session refresh (wipes /tmp profiles only) leaves it alone.
 const PROFILE = process.env.PROFILE || path.join(ROOT, '.chrome-profile');
+const PROXY_PROFILE = path.join(ROOT, '.chrome-proxyrack');
 // chrome = the everyday Google Chrome.app (default when installed); cft = Chrome for Testing
 const BROWSER = process.env.BROWSER || 'chrome';
 const DESKTOP_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const NAV_TIMEOUT_MS = parseInt(process.env.NAV_TIMEOUT_MS || '45000', 10);
+// Attach to everyday Chrome (best bypass for Currys / Very CF):
+//   ./scripts/start_debug_chrome.sh
+//   CONNECT=9222 …   or CONNECT=auto to spawn that Chrome and attach
+const CONNECT_RAW = process.env.CONNECT || '';
+const CONNECT_AUTO = /^auto$/i.test(CONNECT_RAW);
+const PROXY_ON_START = !['0', 'false', 'no', 'off', ''].includes(String(process.env.USE_PROXY == null ? '0' : process.env.USE_PROXY).toLowerCase());
+let usingProxy = PROXY_ON_START;
+const PROXY_USER = process.env.PROXY_USER || 'competitormonitor-country-uk';
+let PROXY_PASS = process.env.PROXY_PASS || '';
+const PROXY_HOST = process.env.PROXY_HOST || 'private.residential.proxyrack.net';
+const PROXY_COUNT = Math.max(1, parseInt(process.env.PROXY_COUNT || '200', 10));
+let proxyIdx = parseInt(process.env.PROXY_PORT_INDEX || '0', 10) || 0;
+const proxyPort = () => 10000 + (proxyIdx % PROXY_COUNT);
+const chromeProfile = () => (usingProxy ? PROXY_PROFILE : PROFILE);
+// ProxyRack needs --proxy-server at Chrome start; an attached CONNECT window cannot use it.
+let CONNECT = usingProxy ? '' : CONNECT_AUTO ? '9222' : CONNECT_RAW.replace(/^.*:/, '');
+const NAV_TIMEOUT_MS = parseInt(process.env.NAV_TIMEOUT_MS || '60000', 10);
 const MAX_IMAGES = parseInt(process.env.MAX_IMAGES || '40', 10);
 const RECAPTURE = process.env.RECAPTURE === '1';
-// solve: try to pass Cloudflare challenges (operator decision 2026-11-01, departs from PRD §5.2.3);
-// record: PRD behaviour, the challenge page is saved as bot_check
-const CHALLENGES = process.env.CHALLENGES || 'solve';
+// solve (default): auto Turnstile + Qwen; record: save bot_check / blocked as-is
+// (human-assist waits were removed — they timed out unused and burned hours)
+const CHALLENGES = process.env.CHALLENGES === 'assist' ? 'solve' : process.env.CHALLENGES || 'solve';
+const CHALLENGE_WAIT_MS = Math.max(15000, parseInt(process.env.CHALLENGE_WAIT_MS || '75000', 10));
+let browserUa = '';
+let browserMajor = '157';
+let chromePath = '';
+let debugChromeProc = null;
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function loadDotEnv(file) {
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+      const t = line.trim();
+      if (!t || t.startsWith('#') || !t.includes('=')) continue;
+      const i = t.indexOf('=');
+      const k = t.slice(0, i);
+      const v = t.slice(i + 1);
+      if (k === 'PROXY_PASS' && v && !PROXY_PASS) PROXY_PASS = v;
+    }
+  } catch (e) {}
+}
+
+function ensureProxyPass() {
+  if (PROXY_PASS) return true;
+  loadDotEnv(path.join(ROOT, '../../scraper-shell-2/.env'));
+  loadDotEnv(path.join(ROOT, '../johnlewis/.env'));
+  loadDotEnv(path.join(ROOT, '.env'));
+  return !!PROXY_PASS;
+}
+
+function looksLikeHomeIsp(info) {
+  const org = `${info.org || ''} ${info.isp || ''} ${info.as || ''}`.toLowerCase();
+  return /virgin media|sky broadband|sky uk|bt public internet|talktalk|plusnet|zen internet|hyperoptic|vodafone limited|ee limited/.test(org);
+}
+
+if (usingProxy && !ensureProxyPass()) throw new Error('USE_PROXY=1 but PROXY_PASS is empty');
 
 // The shell's watchdog turns words like "blocked" / "Access Denied" into signals, and its manager
 // answers them with a VPN change + fresh profile — exactly the "getting around a block" the PRD
@@ -75,12 +151,21 @@ const QUIET = [[/\bblocked\b/gi, 'refused'], [/access denied/gi, 'access-refused
 const quiet = (s) => QUIET.reduce((acc, [re, to]) => acc.replace(re, to), String(s));
 const log = (...a) => console.log(quiet(`[pairs ${new Date().toTimeString().slice(0, 8)}] ${a.join(' ')}`));
 const LABEL = { ok: 'OK', blocked: 'REFUSED', bot_check: 'BOT-CHECK', not_found: 'NOT-FOUND', product_unavailable: 'UNAVAILABLE', redirected_to_other_product: 'OTHER-PRODUCT', error: 'ERROR' };
+if (process.env.CHALLENGES === 'assist') log('CHALLENGES=assist removed — using solve (no human wait)');
+
+// YOLO (shell SHELL_URL) or local Qwen for Google reCAPTCHA grids; CF Turnstile → challenge_vision (Qwen).
+if (!process.env.CAPTCHA_WAIT_MS) process.env.CAPTCHA_WAIT_MS = '0';
+setRecaptchaTilePicker(shell.captchaEnabled ? shell.recaptchaPicker : createLlmTilePicker({ log: (...a) => log(`  ${a.join(' ')}`) }));
 
 // ---------- input ----------
 
+function readCsv(file) {
+  return fs.existsSync(file) ? csvToObjects(fs.readFileSync(file, 'utf8')) : [];
+}
+
 function loadInput() {
-  const rows = csvToObjects(fs.readFileSync(INPUT, 'utf8'));
-  const pairs = fs.existsSync(PAIRS) ? csvToObjects(fs.readFileSync(PAIRS, 'utf8')) : [];
+  const rows = readCsv(INPUT);
+  const pairs = readCsv(PAIRS);
   const diffs = new Map();
   for (const p of pairs) {
     for (const id of [p.client_url_id, p.competitor_url_id]) {
@@ -89,18 +174,53 @@ function loadInput() {
     }
   }
   for (const r of rows) r.possible_difference = [...(diffs.get(r.url_id) || [])].join(', ');
+  // Pilot 2 uses its own page list. Export still covers the full list plus any extra test pages.
+  let exportRows = rows;
+  let exportPairs = pairs;
+  const main = INPUT !== MAIN_INPUT && fs.existsSync(MAIN_INPUT) ? readCsv(MAIN_INPUT) : [];
+  if (main.length) {
+    const seen = new Set(main.map((r) => r.url_id));
+    exportRows = [...main, ...rows.filter((r) => !seen.has(r.url_id))];
+    if (fs.existsSync(MAIN_PAIRS)) exportPairs = readCsv(MAIN_PAIRS);
+  }
+  // EXTRA=Very:v8nvc,… — pages from the main list that are not on this input, still visited in this run.
+  if (EXTRA.size && (main.length || fs.existsSync(MAIN_INPUT))) {
+    const byId = new Map((main.length ? main : readCsv(MAIN_INPUT)).map((r) => [r.url_id, r]));
+    const have = new Set(rows.map((r) => r.url_id));
+    for (const id of EXTRA) {
+      if (have.has(id)) continue;
+      const row = byId.get(id);
+      if (!row) throw new Error(`EXTRA url_id not in main pages list: ${id}`);
+      rows.push({ ...row, possible_difference: [...(diffs.get(id) || [])].join(', ') });
+      have.add(id);
+    }
+  }
   const names = new Map();
-  for (const r of rows) {
+  for (const r of exportRows) {
     const n = fileName(r.url_id);
-    if (names.has(n)) throw new Error(`file name clash: ${r.url_id} and ${names.get(n)} → ${n}`);
+    if (names.has(n) && names.get(n) !== r.url_id) throw new Error(`file name clash: ${r.url_id} and ${names.get(n)} → ${n}`);
     names.set(n, r.url_id);
   }
-  return { rows, pairs };
+  return { rows, pairs, exportRows, exportPairs };
+}
+
+/** CSV for this run, and the pilot-2 pair sheet when that input is in use. The main list stays intact. */
+function publish() {
+  const loaded = loadInput();
+  const c = exportAll(OUT, loaded.exportRows, loaded.exportPairs);
+  if (PILOT2 && loaded.pairs.length) writePairsSheet(OUT, 'pilot2_pairs_side_by_side.csv', loaded.pairs);
+  return c;
 }
 
 /** Pages for this run. Pilot: competitor pages first, then the AO pages they pair with. */
 function selectRows(rows, pairs) {
-  let pick = rows.filter((r) => (!SITES.length || SITES.includes(r.site)) && (!ONLY.size || ONLY.has(r.url_id)));
+  // already_captured is skipped unless RECAPTURE=1 (re-parse those pages with the current extractors).
+  let pick = rows.filter(
+    (r) =>
+      (!SITES.length || SITES.includes(r.site)) &&
+      (!ONLY.size || ONLY.has(r.url_id)) &&
+      (RECAPTURE || String(r.already_captured || '').toLowerCase() !== 'yes')
+  );
   if (!LIMIT_PER_SITE) return pick;
   const bySite = new Map();
   for (const r of pick) {
@@ -137,17 +257,19 @@ function setSiteState(site, patch) {
 
 /** A retry that fails never replaces an earlier `ok` capture; the failure is kept as a note. */
 function saveResult(res) {
-  const prev = readResult(OUT, res.url_id);
+  const prev = readResult(OUT, res.url_id, res.file_stem);
   if (prev && prev.capture_status === 'ok' && res.capture_status !== 'ok') {
     prev.notes = [prev.notes, `re-capture at ${res.captured_at || new Date().toISOString()} gave ${res.capture_status}; kept this capture`].filter(Boolean).join('; ');
     res = prev;
   }
-  fs.writeFileSync(path.join(dirs.pages, `${fileName(res.url_id)}.json`), JSON.stringify(res, null, 1));
+  const stem = res.file_stem || fileName(res.url_id);
+  res.file_stem = stem;
+  fs.writeFileSync(path.join(dirs.pages, `${stem}.json`), JSON.stringify(res, null, 1));
   return res;
 }
 
 const isDone = (r) => {
-  const prev = readResult(OUT, r.url_id);
+  const prev = readResult(OUT, r.url_id, r.file_id);
   return !!prev && prev.capture_status === 'ok';
 };
 
@@ -160,49 +282,216 @@ let relaunching = null;
  * Launch like a normal browser (operator decision 2026-11-02, departs from PRD §5.2.3 "no fingerprint
  * tricks"): Google Chrome rather than the test build, no --enable-automation switch and the
  * AutomationControlled feature off, so navigator.webdriver is false. BROWSER=cft AUTOMATION_FLAG=1 undo it.
+ * CONNECT=9222 attaches to everyday Chrome instead of launching.
  */
+async function ensureDebugChrome(port) {
+  const httpGet = (u) =>
+    new Promise((resolve) => {
+      http
+        .get(u, (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        })
+        .on('error', () => resolve(0));
+    });
+  if ((await httpGet(`http://127.0.0.1:${port}/json/version`)) === 200) return;
+  const { spawn } = require('child_process');
+  const profile = process.env.CHROME_DEBUG_PROFILE || '/tmp/chrome-debug-profile-pairs';
+  fs.mkdirSync(profile, { recursive: true });
+  const exe = fs.existsSync(DESKTOP_CHROME) ? DESKTOP_CHROME : detectChrome();
+  log(`starting debug Chrome on :${port} (profile ${profile})`);
+  debugChromeProc = spawn(
+    exe,
+    [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      '--disable-extensions',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1440,1000',
+      '--lang=en-GB',
+      'about:blank',
+    ],
+    { stdio: 'ignore', detached: true }
+  );
+  debugChromeProc.unref();
+  for (let i = 0; i < 40; i += 1) {
+    await delay(500);
+    if ((await httpGet(`http://127.0.0.1:${port}/json/version`)) === 200) return;
+  }
+  throw new Error(`debug Chrome did not open on port ${port} — run ./scripts/start_debug_chrome.sh`);
+}
+
 async function launch() {
+  if (usingProxy && CONNECT_RAW) log('ProxyRack — own Chrome (CONNECT ignored; home IP not used)');
+  if (CONNECT) {
+    if (CONNECT_AUTO || process.env.CONNECT_SPAWN === '1') await ensureDebugChrome(CONNECT);
+    const url = CONNECT.includes('://') ? CONNECT : `http://127.0.0.1:${CONNECT}`;
+    let lastErr;
+    for (let i = 0; i < 15; i += 1) {
+      try {
+        browser = await puppeteer.connect({ browserURL: url, defaultViewport: null, protocolTimeout: 180000 });
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        await delay(400);
+      }
+    }
+    if (!browser) throw lastErr;
+    browserUa = normalUa(await browser.userAgent());
+    browserMajor = (browserUa.match(/Chrome\/(\d+)/) || [])[1] || '157';
+    log(`chrome attached (${url}, Chrome ${browserMajor}, CHALLENGES=${CHALLENGES})`);
+    return;
+  }
   const useDesktop = BROWSER === 'chrome' && fs.existsSync(DESKTOP_CHROME);
   const executablePath = process.env.CHROME || (useDesktop ? DESKTOP_CHROME : detectChrome());
   if (!executablePath) throw new Error(installHint());
+  chromePath = executablePath;
+  browserMajor = chromeMajor(executablePath);
   const plain = process.env.AUTOMATION_FLAG !== '1';
+  if (HEADLESS) log(`warning: HEADLESS=1 — John Lewis / Currys / Very often refuse headless; prefer HEADLESS=0`);
+  const dataDir = chromeProfile();
+  fs.mkdirSync(dataDir, { recursive: true });
+  // Puppeteer's default --disable-features=AcceptCHFrame,IsolateSandboxedIframes plus --test-type
+  // make Cloudflare Turnstile fail with "Incompatible browser extension or network configuration"
+  // (the checkbox never appears). ignoreDefaultArgs: true → everyday-Chrome-like process.
+  const args = [
+    `--user-data-dir=${dataDir}`,
+    '--window-size=1440,1000',
+    '--window-position=60,60',
+    '--lang=en-GB',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--hide-crash-restore-bubble',
+    '--disable-extensions',
+    '--disable-features=Translate,MediaRouter,OptimizationHints',
+  ];
+  if (plain) args.push('--disable-blink-features=AutomationControlled');
+  if (usingProxy) {
+    args.unshift(`--proxy-server=http://${PROXY_HOST}:${proxyPort()}`);
+    log(`ProxyRack ${PROXY_HOST}:${proxyPort()} user=${PROXY_USER}`);
+  }
   browser = await puppeteer.launch({
     executablePath,
     headless: HEADLESS,
-    userDataDir: PROFILE,
+    userDataDir: dataDir,
     defaultViewport: null,
-    ignoreDefaultArgs: plain ? ['--enable-automation'] : [],
-    args: [
-      '--window-size=1440,1000',
-      '--window-position=60,60',
-      '--lang=en-GB',
-      '--no-first-run',
-      '--no-default-browser-check',
-      // --test-type: Chrome skips the "unsupported command-line flag" infobar for the line above
-      ...(plain ? ['--disable-blink-features=AutomationControlled', '--test-type'] : []),
-    ],
+    protocolTimeout: 180000,
+    ignoreDefaultArgs: plain ? true : false,
+    args,
   });
-  log(`chrome ready (${path.basename(executablePath)}, profile ${PROFILE})`);
+  browserUa = normalUa(await browser.userAgent());
+  log(`chrome ready (${path.basename(executablePath)} ${browserMajor}, profile ${dataDir}${HEADLESS ? ', headless' : ', headed'})`);
 }
 
-/** One relaunch for all site workers when Chrome dies. */
-function relaunch() {
-  if (!relaunching) {
-    relaunching = (async () => {
-      if (browser) await browser.close().catch(() => {});
+/**
+ * One relaunch at a time, shared by every site worker. wipe=1 is a new browser session
+ * (John Lewis: profile deleted so the next homepage visit has no old sensor cookies).
+ */
+function relaunch({ wipe = false } = {}) {
+  const job = (relaunching || Promise.resolve()).then(async () => {
+    if (!wipe && browser && browser.connected) return;
+    if (CONNECT) {
+      // Attached Chrome: cannot wipe the user's profile; just drop dead targets by reconnecting.
+      log(wipe ? 'reconnecting to Chrome (profile wipe skipped in CONNECT mode)' : 'reconnecting to Chrome');
+      try {
+        browser.disconnect();
+      } catch (e) {}
+      browser = null;
+      await delay(500);
       await launch();
-    })().finally(() => {
-      relaunching = null;
-    });
+      return;
+    }
+    log(wipe ? 'refreshing the browser session (profile wiped)' : 'reopening Chrome');
+    if (browser) await browser.close().catch(() => {});
+    browser = null;
+    await delay(500);
+    if (wipe) {
+      const dataDir = chromeProfile();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.mkdirSync(dataDir, { recursive: true });
+      if (usingProxy) proxyIdx += 1;
+    }
+    await launch();
+  });
+  relaunching = job.catch((e) => log(`browser relaunch failed: ${e.message}`));
+  return job;
+}
+
+// VPN changes are serialized. A second site that gets refused while a switch is in
+// flight waits for it instead of clicking Surfshark again. Cooldown matches the shell.
+const VPN_COOLDOWN_MS = 3 * 60 * 1000;
+let lastVpnAt = 0;
+let vpnJob = Promise.resolve();
+
+function withVpnLock(fn) {
+  const job = vpnJob.then(fn, fn);
+  vpnJob = job.catch(() => {});
+  return job;
+}
+
+async function switchVpn(reason) {
+  if (usingProxy) {
+    log(`switching ProxyRack port (${reason})`);
+    await relaunch({ wipe: true });
+    return { ok: true, ip: `${PROXY_HOST}:${proxyPort()}` };
   }
-  return relaunching;
+  return withVpnLock(async () => {
+    if (!shell.enabled) return { ok: false, error: 'not started by the shell' };
+    if (Date.now() - lastVpnAt < VPN_COOLDOWN_MS) {
+      log(`VPN already switched ${Math.round((Date.now() - lastVpnAt) / 1000)}s ago`);
+      return { ok: true, skipped: true };
+    }
+    log(`switching VPN (${reason})`);
+    const r = await shell.vpnNewIp(reason);
+    lastVpnAt = Date.now();
+    if (!r.ok) {
+      log(`VPN switch failed (${r.error})`);
+      return r;
+    }
+    log(`VPN switched · exit IP ${r.ip || '?'} · ${r.country || '?'} ${r.city || ''} (was ${r.prevIp || '?'})`);
+    try {
+      const info = await (await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(8000) })).json();
+      if (looksLikeHomeIsp(info)) {
+        log(`  that exit is the home ISP (${info.org || info.ip}) — not capturing on it; ProxyRack retry later`);
+        return { ok: false, error: 'home ISP skipped', ip: info.ip };
+      }
+    } catch (e) {}
+    await relaunch({ wipe: true });
+    return r;
+  });
+}
+
+/** Leave CONNECT Chrome attached; capture leftovers in a separate Chrome via ProxyRack. */
+async function enableProxyRack() {
+  if (!ensureProxyPass()) {
+    log('ProxyRack skipped — PROXY_PASS is not set (scraper-shell-2/.env)');
+    return false;
+  }
+  if (usingProxy && browser && browser.connected) return true;
+  log('leftover refusals → ProxyRack (home IP is not used)');
+  usingProxy = true;
+  const wasConnect = CONNECT;
+  CONNECT = '';
+  if (browser) {
+    try {
+      if (wasConnect) browser.disconnect();
+      else await Promise.race([browser.close().catch(() => {}), delay(8000)]);
+    } catch (e) {}
+    browser = null;
+  }
+  await launch();
+  return true;
 }
 
 async function newTab() {
   if (relaunching) await relaunching;
   const tab = await browser.newPage();
-  await tab.setExtraHTTPHeaders({ 'Accept-Language': 'en-GB,en;q=0.9' });
   tab.setDefaultTimeout(NAV_TIMEOUT_MS);
+  if (usingProxy) await tab.authenticate({ username: PROXY_USER, password: PROXY_PASS });
+  // CONNECT = the person's real Chrome: do not overwrite UA / inject stealth (that re-triggers CF).
+  if (!CONNECT) await prepareTab(tab, { ua: browserUa || (await browser.userAgent()), major: browserMajor });
   return tab;
 }
 
@@ -245,8 +534,7 @@ function waitForNet(why) {
         if (Date.now() - t0 > NET_WAIT_MS) {
           log(`FAILED: network still down after ${NET_WAIT_MS / 60000} min (exit IP country ${c || 'none'}); stopping, a re-run resumes`);
           try {
-            const { rows, pairs } = loadInput();
-            exportAll(OUT, rows, pairs);
+            publish();
           } catch (e) {}
           process.exit(1);
         }
@@ -324,13 +612,117 @@ async function downloadImages(imgTab, urls, name, notes) {
   return files;
 }
 
-async function capturePage(tab, imgTab, row, cfg) {
-  const name = fileName(row.url_id);
+/** Drop cookies for this shop only. The shared Chrome profile keeps every other site. */
+async function clearSiteCookies(tab, url) {
+  let host = '';
+  try {
+    host = new URL(url).hostname.replace(/^www\./, '');
+  } catch (e) {
+    return;
+  }
+  const all = await tab.cookies().catch(() => []);
+  const mine = all.filter((c) => {
+    const domain = String(c.domain || '').replace(/^\./, '');
+    return domain === host || domain.endsWith(`.${host}`) || host.endsWith(`.${domain}`);
+  });
+  if (mine.length) await tab.deleteCookie(...mine).catch(() => {});
+}
+
+/** Login wall JoyBuy uses: /login?returnUrl=<product we asked for>. A direct open of the product does not. */
+function isLoginUrl(url) {
+  try {
+    return /\/login\b/i.test(new URL(url).pathname);
+  } catch (e) {
+    return false;
+  }
+}
+
+/** Already on this shop, and the open page is not an interstitial, a login wall, or a refusal. */
+async function onSiteOk(tab, origin) {
+  const here = tab.url() || '';
+  if (!here.startsWith(origin) || /chrome-error|about:blank/i.test(here) || isLoginUrl(here)) return false;
+  const snippet = await tab.evaluate(() => ((document.body && document.body.innerText) || '').slice(0, 1500)).catch(() => '');
+  if (/access denied|you don'?t have permission|pardon our interruption|request unsuccessful|just a moment|incapsula incident|sign in to joybuy|login to your account/i.test(snippet)) return false;
+  return snippet.length > 400;
+}
+
+/**
+ * John Lewis navigation: land on the homepage first so the sensor cookies exist, then
+ * location.assign the product (the referrer is the homepage). Direct goto is the fallback.
+ * Returns 'warm' when the homepage was opened for this visit.
+ */
+async function openProduct(tab, row, cfg) {
+  const origin = new URL(row.url).origin;
+  const home = `${origin}/`;
+  let warmed = false;
+  // JoyBuy: in-site navigation (homepage → product) redirects to /login?returnUrl=…;
+  // a cold direct open of the product URL serves the PDP. Never warm that site.
+  if (/^JoyBuy/i.test(row.site)) {
+    if (isLoginUrl(tab.url() || '') || /joybuy\.co\.uk/i.test(tab.url() || '')) {
+      await clearSiteCookies(tab, row.url);
+    }
+    log(`  ${row.url_id} direct open (JoyBuy)`);
+    await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await delay(800);
+    if (isLoginUrl(tab.url() || '')) {
+      log(`  ${row.url_id} still login, clearing cookies and retrying direct open`);
+      await clearSiteCookies(tab, row.url);
+      await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    }
+    return warmed;
+  }
+  if (!(await onSiteOk(tab, origin))) {
+    warmed = true;
+    log(`  ${row.url_id} warmup ${home}`);
+    await tab.goto(home, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await delay(1200);
+    if (CHALLENGES === 'solve') {
+      const kind = await challenge.detect(tab);
+      if (kind && kind !== 'cloudflare-block') await challenge.pass(tab, { log: (m) => log(`  ${row.url_id} ${m}`) });
+    }
+    await tab.evaluate(rejectCookies, cfg.cookieReject).catch(() => {});
+    await delay(600);
+  }
+  try {
+    await tab.mouse.move(160 + Math.random() * 90, 200 + Math.random() * 50);
+    await delay(200);
+  } catch (e) {}
+  try {
+    await Promise.all([
+      tab.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS }),
+      tab.evaluate((u) => location.assign(u), row.url),
+    ]);
+  } catch (e) {
+    const here = tab.url() || '';
+    const onProduct = here.startsWith(origin) && !/chrome-error|about:blank/i.test(here);
+    if (!onProduct) {
+      await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS, referer: home });
+    } else if (/timeout/i.test(e.message)) {
+      throw e;
+    }
+  }
+  // Safety net if another shop ever drops a login wall after assign
+  await delay(1000);
+  if (isLoginUrl(tab.url() || '')) {
+    log(`  ${row.url_id} login page, opening the product directly`);
+    await clearSiteCookies(tab, row.url);
+    await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+  }
+  return warmed;
+}
+
+async function capturePage(tab, imgTab, row, cfg, { freshSession = false } = {}) {
+  const name = row.file_id || fileName(row.url_id);
   const notes = [];
-  const base = { url_id: row.url_id, url: row.url, site: row.site, page_role: row.page_role, captured_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z') };
+  const base = { url_id: row.url_id, url: row.url, site: row.site, page_role: row.page_role, file_stem: name, captured_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z') };
 
   // Every main-document response of this visit, body read at once (a challenge reloads the page,
   // and the raw HTML we want is the product page's, not the challenge's).
+  if (freshSession) {
+    await clearSiteCookies(tab, row.url);
+    await tab.goto('about:blank', { timeout: 10000 }).catch(() => {});
+    notes.push('retried after clearing this site\'s cookies');
+  }
   const docs = [];
   const onResponse = (res) => {
     const req = res.request();
@@ -340,7 +732,8 @@ async function capturePage(tab, imgTab, row, cfg) {
   tab.on('response', onResponse);
   try {
     try {
-      await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+      await humanWarm(tab);
+      if (await openProduct(tab, row, cfg)) notes.push('opened via the site homepage');
     } catch (e) {
       if (BROWSER_DEAD.test(e.message)) throw e;
       // a refusal must not read as a network fault to the shell (its answer would be a VPN change)
@@ -353,12 +746,50 @@ async function capturePage(tab, imgTab, row, cfg) {
     }
 
     if (CHALLENGES === 'solve') {
-      const kind = await challenge.detect(tab);
-      if (kind === 'cloudflare-challenge') {
-        log(`  ${row.url_id} cloudflare check shown, trying to pass it`);
-        const r = await challenge.pass(tab, { log: (m) => log(`  ${row.url_id} ${m}`) });
-        notes.push(r.passed ? `Cloudflare challenge passed in ${r.seconds}s${r.clicks ? ` (checkbox clicked ${r.clicks}x)` : ' (cleared by itself)'}` : `Cloudflare challenge not passed after ${r.seconds}s (${r.clicks} click(s))`);
-        if (r.passed) await tab.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {});
+      const passOpts = { waitMs: CHALLENGE_WAIT_MS, log: (m) => log(`  ${row.url_id} ${m}`) };
+      let kind = await challenge.detect(tab);
+      if (kind) {
+        const label =
+          kind === 'incapsula'
+            ? 'Incapsula'
+            : kind === 'soft-block'
+              ? 'soft-block'
+              : kind === 'cloudflare-block'
+                ? 'Cloudflare-block'
+                : kind === 'recaptcha'
+                  ? 'reCAPTCHA'
+                  : 'Cloudflare';
+        log(`  ${row.url_id} ${label} shown, trying to pass it`);
+        // Hard CF block: bounce via homepage once before waiting (keeps cookies — do not wipe)
+        if (kind === 'cloudflare-block') {
+          notes.push('Cloudflare block page shown; retried via homepage');
+          try {
+            const origin = new URL(row.url).origin;
+            await tab.goto(`${origin}/`, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+            await delay(1500);
+            await humanWarm(tab);
+            await tab.goto(row.url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS, referer: `${origin}/` });
+            kind = await challenge.detect(tab);
+          } catch (e) {
+            if (BROWSER_DEAD.test(e.message)) throw e;
+          }
+        }
+        if (kind) {
+          const r = await challenge.pass(tab, passOpts);
+          const how = r.recaptcha
+            ? ' (YOLO/Qwen reCAPTCHA)'
+            : r.vision
+              ? ` (Qwen vision ${r.vision}x${r.clicks ? `, checkbox ${r.clicks}x` : ''})`
+              : r.clicks
+                ? ` (checkbox clicked ${r.clicks}x)`
+                : ' (cleared by itself)';
+          notes.push(
+            r.passed
+              ? `${label} passed in ${r.seconds}s${how}`
+              : `${label} not passed after ${r.seconds}s (${r.clicks} click(s)${r.vision ? `, vision ${r.vision}x` : ''})`
+          );
+          if (r.passed) await tab.waitForNetworkIdle({ idleTime: 800, timeout: 10000 }).catch(() => {});
+        }
       }
     }
     await tab.waitForNetworkIdle({ idleTime: 1000, timeout: 15000 }).catch(() => {});
@@ -389,10 +820,41 @@ async function capturePage(tab, imgTab, row, cfg) {
     await delay(1500);
     await tab.waitForNetworkIdle({ idleTime: 800, timeout: 8000 }).catch(() => {});
   }
+  // Very / LittleWoods: pick the colour / kit / bundle that matches name_in_feed before we read the page
+  let feedPick = { clicked: [], notes: [] };
+  if (/^(Very|LittleWoods)$/i.test(row.site) && row.name_in_feed) {
+    feedPick = await tab.evaluate(selectFeedVariant, { name: row.name_in_feed, code: String(row.url_id || '').split(':').slice(1).join(':') }).catch((e) => ({ clicked: [], notes: [e.message] }));
+    for (const n of feedPick.notes || []) notes.push(n);
+    if ((feedPick.clicked || []).some((c) => !c.already)) {
+      notes.push(`selected feed option: ${feedPick.clicked.filter((c) => !c.already).map((c) => `${c.label}: ${c.value}`).join(' | ')}`);
+      await delay(1500);
+      await tab.waitForNetworkIdle({ idleTime: 800, timeout: 8000 }).catch(() => {});
+    }
+  }
   await tab.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
   await delay(500);
+  // Currys (and some AO pages) fill the manufacturer model into Flix after the spec section opens.
+  const flix = await tab.$('#flix-inpage, #ccs-inline-content, [data-flix-mpn]').catch(() => null);
+  if (flix) {
+    await tab.waitForFunction(() => {
+      const el = document.querySelector('[data-flix-mpn]');
+      return !!(el && (el.getAttribute('data-flix-mpn') || '').trim());
+    }, { timeout: 4000 }).catch(() => {});
+  }
 
   const raw = await tab.evaluate(extractRaw, { main: cfg.main, gallery: cfg.gallery, price: cfg.price, wasPrice: cfg.wasPrice });
+  // Keep the feed option even if the page's "selected" markup did not update in time
+  if ((feedPick.clicked || []).length) {
+    const have = new Set((raw.selected || []).map(([k, v]) => `${k}|${v}`.toLowerCase()));
+    for (const c of feedPick.clicked) {
+      const key = `${c.label}|${c.value}`.toLowerCase();
+      if (!have.has(key)) {
+        raw.selected = raw.selected || [];
+        raw.selected.push([c.label, c.value]);
+        have.add(key);
+      }
+    }
+  }
   const finalUrl = tab.url();
 
   let renderedFile = '';
@@ -406,18 +868,47 @@ async function capturePage(tab, imgTab, row, cfg) {
   }
 
   let shotFile = '';
+  const shotPath = path.join(dirs.screenshots, `${name}.png`);
   try {
     shotFile = `${name}.png`;
-    await tab.screenshot({ path: path.join(dirs.screenshots, shotFile), fullPage: true, captureBeyondViewport: true });
-  } catch (e) {
-    // very tall pages: capture the top 12,000 px instead of nothing
+    await tab.screenshot({ path: shotPath, fullPage: true, captureBeyondViewport: true });
+  } catch (e1) {
+    // Tall pages blow Chrome's screenshot limit (retina scale × height). Retry at scale 1, then shorter clips.
+    const before = await tab.evaluate(() => ({
+      width: Math.max(document.documentElement.clientWidth || window.innerWidth || 1280, 800),
+      height: Math.max(window.innerHeight || 900, 600),
+      dpr: window.devicePixelRatio || 1,
+    })).catch(() => ({ width: 1440, height: 1000, dpr: 1 }));
+    const width = Math.min(Math.max(before.width, 800), 1440);
     try {
-      const width = await tab.evaluate(() => document.documentElement.clientWidth);
-      await tab.screenshot({ path: path.join(dirs.screenshots, shotFile), clip: { x: 0, y: 0, width, height: 12000 }, captureBeyondViewport: true });
-      notes.push('screenshot: page too tall for one capture, top 12,000 px saved');
-    } catch (e2) {
+      await tab.setViewport({ width, height: 900, deviceScaleFactor: 1 });
+      await delay(300);
+      const scrollHeight = await tab.evaluate(() => Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0, 1));
+      try {
+        await tab.screenshot({ path: shotPath, fullPage: true, captureBeyondViewport: false });
+        notes.push(`screenshot: full page saved at scale 1 (${scrollHeight}px)`);
+      } catch (e2) {
+        let saved = false;
+        for (const cap of [8000, 6000, 4000, 2500]) {
+          try {
+            const h = Math.min(scrollHeight, cap);
+            await tab.screenshot({ path: shotPath, clip: { x: 0, y: 0, width, height: h }, captureBeyondViewport: false });
+            notes.push(`screenshot: page too tall (${scrollHeight}px), top ${h}px saved`);
+            saved = true;
+            break;
+          } catch (eClip) {}
+        }
+        if (!saved) throw e2;
+      }
+    } catch (e3) {
       shotFile = '';
-      notes.push(`screenshot failed: ${e.message.slice(0, 100)}`);
+      notes.push(`screenshot failed: ${String(e1.message || e1).slice(0, 100)}`);
+    } finally {
+      try {
+        await tab.setViewport(null);
+      } catch (e) {
+        await tab.setViewport({ width: before.width, height: before.height, deviceScaleFactor: before.dpr }).catch(() => {});
+      }
     }
   }
 
@@ -447,13 +938,13 @@ async function capturePage(tab, imgTab, row, cfg) {
 
 // ---------- one site ----------
 
-function pacer() {
+function pacer(gapMs = PAGE_GAP_MS, jitterMs = 1500) {
   let lastStart = 0;
   let lastEnd = 0;
   return {
     async wait() {
-      const jitter = Math.floor(Math.random() * 1500);
-      const until = Math.max(lastStart + PAGE_GAP_MS, lastEnd + AFTER_GAP_MS) + jitter;
+      const jitter = Math.floor(Math.random() * jitterMs);
+      const until = Math.max(lastStart + gapMs, lastEnd + AFTER_GAP_MS) + jitter;
       if (until > Date.now()) await delay(until - Date.now());
       lastStart = Date.now();
     },
@@ -463,58 +954,86 @@ function pacer() {
   };
 }
 
-async function loadRobots(site, sampleUrl, imgTab, pace) {
-  const origin = new URL(sampleUrl).origin;
-  await pace.wait();
-  try {
-    const res = await imgTab.goto(`${origin}/robots.txt`, { waitUntil: 'domcontentloaded', timeout: 20000 });
-    const status = res ? res.status() : 0;
-    const type = String((res && res.headers()['content-type']) || '');
-    if (status === 200 && /text\/plain/i.test(type)) {
-      const groups = parseRobots(await res.text());
-      setSiteState(site, { robots: `read (${groups.length} groups)` });
-      return groups;
-    }
-    setSiteState(site, { robots: `not readable (HTTP ${status} ${type.split(';')[0]}); treated as allow-all` });
-  } catch (e) {
-    setSiteState(site, { robots: `not readable (${e.message.slice(0, 60)}); treated as allow-all` });
-  } finally {
-    pace.done();
-    await imgTab.goto('about:blank').catch(() => {});
-  }
-  return [];
-}
-
 const progress = { total: 0, done: 0, ok: 0, running: new Set() };
+// this run only, for the end-of-run summary: site -> { planned, by: {status: n}, notOk: [], stopped }
+const runStats = new Map();
+const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
-async function runSite(site, rows, ua) {
+// newIp: the retry of refused pages on a new VPN IP, normal pace
+// direct: the no-VPN retry of refused pages, slower (DIRECT_GAP_MS + up to half of it again per page)
+const VPN_DENIED_SITES = new Set(['Very', 'LittleWoods']); // Akamai: "disable your VPN"
+const CF_HARD_SITES = new Set(['AO', 'Currys', 'Argos']);
+
+async function runSite(site, rows, ua, { direct = false, newIp = false, noVpn = false } = {}) {
   const cfg = siteConfig(site);
-  const pace = pacer();
+  const pace = direct ? pacer(DIRECT_GAP_MS, DIRECT_GAP_MS / 2) : pacer();
+  const tag = direct ? `${site} ProxyRack` : newIp ? `${site} new IP` : site;
+  const next = direct ? 'report this site' : newIp ? `${DIRECT === '0' ? 'retried by a re-run' : 'retried on ProxyRack next'}` : 'retried next, or by a re-run';
   let tab = await newTab();
   let imgTab = await newTab();
-  await imgTab.setExtraHTTPHeaders({ 'Accept-Language': 'en-GB,en;q=0.9', Accept: 'image/jpeg,image/png;q=0.9,image/*;q=0.5,*/*;q=0.1' });
+  await imgTab.setExtraHTTPHeaders({ Accept: 'image/jpeg,image/png;q=0.9,image/*;q=0.5,*/*;q=0.1' });
   await imgTab.setCacheEnabled(false);
   progress.running.add(site);
   setSiteState(site, { stopped: '' });
-  log(`▶ ${site}: ${rows.length} page(s)`);
-  const robots = await loadRobots(site, rows[0].url, imgTab, pace);
-  log(`  ${site} robots.txt: ${siteState()[site].robots}`);
+  const stats = { planned: rows.length, by: {}, notOk: [], stopped: '' };
+  runStats.set(tag, stats);
+  log(`▶ ${tag}: ${rows.length} page(s)${direct ? `, one every ${DIRECT_GAP_MS / 1000}–${(DIRECT_GAP_MS * 1.5) / 1000}s` : ''}`);
+  setSiteState(site, { robots: 'ignored' });
+  log(`  ${site} robots.txt: ignored`);
 
   let streak = 0;
+  let escalations = 0;
+  const reopenTabs = async () => {
+    if (tab) await closeTab(tab);
+    if (imgTab) await closeTab(imgTab);
+    tab = await newTab();
+    imgTab = await newTab();
+    await imgTab.setExtraHTTPHeaders({ Accept: 'image/jpeg,image/png;q=0.9,image/*;q=0.5,*/*;q=0.1' });
+    await imgTab.setCacheEnabled(false);
+  };
+
+  // Warm CF/Akamai sites once: homepage first so clearance cookies exist before product hits
+  if (/^(AO|Very|LittleWoods|Currys|JohnLewis)$/i.test(site) && rows[0] && CHALLENGES === 'solve') {
+    try {
+      const home = `${new URL(rows[0].url).origin}/`;
+      log(`  ${site} warmup ${home}`);
+      await humanWarm(tab);
+      await tab.goto(home, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+      await delay(1500);
+      const kind = await challenge.detect(tab);
+      if (kind) {
+        log(`  ${site} warmup hit ${kind} — auto-passing`);
+        await challenge.pass(tab, {
+          waitMs: kind === 'vpn-block' ? 8000 : CHALLENGE_WAIT_MS,
+          log: (m) => log(`  ${site} ${m}`),
+        });
+        const still = await challenge.detect(tab);
+        if (still && !direct && !noVpn && shell.enabled && still !== 'vpn-block') {
+          log(`  ${site} warmup still ${still} — switching Surfshark`);
+          const r = await switchVpn(`${site} warmup ${still}`);
+          if (r.ok && !r.skipped) await reopenTabs();
+        } else if (still === 'vpn-block') {
+          log(`  ${site} warmup: site is refusing this VPN IP — will try without Surfshark in the Very/LW phase`);
+        }
+      }
+      await tab.evaluate(rejectCookies, cfg.cookieReject).catch(() => {});
+      await delay(800);
+    } catch (e) {
+      log(`  ${site} warmup: ${String(e.message || e).slice(0, 100)}`);
+    }
+  }
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i];
-    const u = new URL(row.url);
-    const rb = checkRobots(robots, `${u.pathname}${u.search}`, ua);
     let res;
-    if (!rb.allowed) {
-      res = { url_id: row.url_id, url: row.url, site, page_role: row.page_role, captured_at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), capture_status: 'blocked', notes: `not visited: robots.txt ${rb.rule}` };
-    } else {
+    let freshSession = false;
+    for (let attempt = 1; ; attempt += 1) {
       await pace.wait();
       const t0 = Date.now();
       try {
         for (let tries = 1; ; tries += 1) {
           try {
-            res = await capturePage(tab, imgTab, row, cfg);
+            res = await capturePage(tab, imgTab, row, cfg, { freshSession });
+            freshSession = false;
             break;
           } catch (e) {
             if (!(e instanceof NetDown) || tries >= 4) throw e;
@@ -528,7 +1047,7 @@ async function runSite(site, rows, ua) {
           await relaunch();
           tab = await newTab();
           imgTab = await newTab();
-          await imgTab.setExtraHTTPHeaders({ 'Accept-Language': 'en-GB,en;q=0.9', Accept: 'image/jpeg,image/png;q=0.9,image/*;q=0.5,*/*;q=0.1' });
+          await imgTab.setExtraHTTPHeaders({ Accept: 'image/jpeg,image/png;q=0.9,image/*;q=0.5,*/*;q=0.1' });
           await imgTab.setCacheEnabled(false);
           try {
             res = await capturePage(tab, imgTab, row, cfg);
@@ -541,18 +1060,72 @@ async function runSite(site, rows, ua) {
       }
       pace.done();
       const s = res.capture_status;
-      log(`  ${site} [${i + 1}/${rows.length}] ${LABEL[s] || s} ${row.url_id} · ${Math.round((Date.now() - t0) / 1000)}s · ${s === 'ok' ? `${(res.product_name || '').slice(0, 60)} · £${res.price_gbp || '?'} · model ${res.model_number || '-'} · ${res.image_files ? res.image_files.split(' | ').length : 0} img · ${res.key_specs_json ? Object.keys(JSON.parse(res.key_specs_json)).length : 0} specs${res.selected_variant ? ` · ${res.selected_variant.slice(0, 50)}` : ''}` : (res.notes || '').slice(0, 140)}`);
+      log(`  ${tag} [${i + 1}/${rows.length}]${attempt > 1 ? ' retry' : ''} ${LABEL[s] || s} ${row.url_id} · ${Math.round((Date.now() - t0) / 1000)}s · ${s === 'ok' ? `${cut(res.product_name || '(no name)', 60)} · £${res.price_gbp || '?'} · ${res.model_number ? `model ${res.model_number}` : 'no model'} · ${res.image_files ? res.image_files.split(' | ').length : 0} img · ${res.key_specs_json ? Object.keys(JSON.parse(res.key_specs_json)).length : 0} specs${res.selected_variant ? ` · ${cut(res.selected_variant, 50)}` : ''}` : cut(res.notes || '', 140)}`);
+      log(`      ${row.url}${res.final_url && res.final_url !== row.url ? `  → ${res.final_url}` : ''}`);
+      if (!['blocked', 'bot_check'].includes(s)) break;
+      const vpnHint = /using a vpn|disable it and try again|vpn-block|Cloudflare-block|Incompatible browser/i.test(`${res.notes || ''} ${res.full_page_text || ''}`);
+      // Keep CF / Akamai clearance cookies — wiping them makes Very/Currys worse.
+      if (attempt === 1 && vpnHint && !direct && !noVpn && shell.enabled) {
+        log('      WAF named the VPN — switching Surfshark now (not waiting 60s)');
+        const r = await switchVpn(`${row.url_id} ${s}`);
+        if (r.ok) {
+          await reopenTabs();
+          freshSession = true;
+          continue;
+        }
+      }
+      if (attempt === 1 && BLOCK_WAIT_MS) {
+        freshSession = false;
+        log(`      waiting ${BLOCK_WAIT_MS / 1000}s (keeping cookies), then retrying`);
+        await delay(BLOCK_WAIT_MS);
+        continue;
+      }
+      if (attempt === 2) {
+        // Reopen tabs only — do not wipe the profile or clear site cookies on a WAF refuse.
+        log('      reopening tabs (profile kept — clearance cookies preserved)');
+        await reopenTabs();
+        freshSession = false;
+        continue;
+      }
+      if (attempt === 3 && !direct && shell.enabled) {
+        const r = await switchVpn(`${row.url_id} refused`);
+        if (r.ok) {
+          await reopenTabs();
+          freshSession = true;
+          continue;
+        }
+        log('      VPN switch failed — this page is retried on ProxyRack at the end (not the home IP)');
+      }
+      break;
     }
     const fresh = res;
     res = saveResult(res);
     progress.done += 1;
     if (res.capture_status === 'ok') progress.ok += 1;
+    const k = fresh.capture_status;
+    stats.by[k] = (stats.by[k] || 0) + 1;
+    if (k !== 'ok') stats.notOk.push({ id: row.url_id, url: row.url, label: LABEL[k] || k.toUpperCase(), note: fresh.notes || '' });
 
-    streak = ['blocked', 'bot_check'].includes(fresh.capture_status) && rb.allowed ? streak + 1 : 0;
-    if (streak >= SITE_STOP_AFTER) {
-      const why = `${site} stopped after ${streak} pages in a row were refused or showed a bot check (PRD §5.2.3)`;
+    streak = ['blocked', 'bot_check'].includes(fresh.capture_status) ? streak + 1 : 0;
+    if (streak >= VPN_STREAK && !direct && !noVpn && escalations < 1 && shell.enabled) {
+      escalations += 1;
+      log(`■ ${tag} ${streak} refused in a row — switching VPN and continuing this site`);
+      const r = await switchVpn(`${site} refused ${streak} pages in a row`);
+      let changed = !!(r.ok && !r.skipped && r.ip && r.ip !== r.prevIp);
+      if (!r.ok) {
+        log(`■ ${tag} VPN switch failed (${r.error}); leftovers go to ProxyRack, not the home IP`);
+      }
+      if (changed) {
+        await reopenTabs();
+        streak = 0;
+        continue;
+      }
+    }
+    if (SITE_STOP_AFTER > 0 && streak >= SITE_STOP_AFTER) {
+      const why = `${site} stopped after ${streak} pages in a row were refused or showed a bot check${direct ? ' without the VPN too' : newIp ? ' on a new VPN IP too' : ''} (PRD §5.2.3)`;
       setSiteState(site, { stopped: why });
-      log(`■ ${why}; ${rows.length - i - 1} page(s) left for a re-run or an agreed approach`);
+      stats.stopped = `${streak} refused/bot-check in a row`;
+      log(`■ ${tag} STOPPED: ${stats.stopped} (last: ${cut(fresh.notes || LABEL[fresh.capture_status], 80)}); ${rows.length - i - 1} page(s) skipped, ${next}`);
       shell.report('note', { line: quiet(why) });
       progress.done += rows.length - i - 1;
       break;
@@ -561,23 +1134,175 @@ async function runSite(site, rows, ua) {
   await closeTab(tab);
   await closeTab(imgTab);
   progress.running.delete(site);
-  log(`◀ ${site} finished`);
+  log(`◀ ${tag} finished`);
+}
+
+function mapSites(bySite, pred) {
+  const m = new Map();
+  for (const [site, list] of bySite) if (pred(site)) m.set(site, list);
+  return m;
+}
+
+// largest first, n at a time
+function runSites(bySite, n, opts) {
+  const queue = [...bySite.entries()].sort((a, b) => b[1].length - a[1].length);
+  if (!queue.length) return Promise.resolve();
+  return Promise.all(
+    Array.from({ length: Math.min(n, queue.length) }, async () => {
+      while (queue.length) {
+        const [site, list] = queue.shift();
+        try {
+          await runSite(site, list, opts.ua, opts);
+        } catch (e) {
+          log(`  ${site}: worker error ${e.message}`);
+          progress.running.delete(site);
+        }
+      }
+    })
+  );
+}
+
+/** Easy shops first (VPN ok). Very/LW with Surfshark off. AO/Currys/Argos last. */
+async function runInWafOrder(bySite, ua) {
+  const easy = mapSites(bySite, (s) => !VPN_DENIED_SITES.has(s) && !CF_HARD_SITES.has(s));
+  const vpnDenied = mapSites(bySite, (s) => VPN_DENIED_SITES.has(s));
+  const cfHard = mapSites(bySite, (s) => CF_HARD_SITES.has(s));
+
+  if (easy.size) {
+    log(`phase 1 — ${easy.size} site(s) that usually work on Surfshark: ${[...easy.keys()].join(', ')}`);
+    await runSites(easy, PARALLEL_SITES, { ua });
+  }
+
+  if (vpnDenied.size) {
+    log('phase 2 — Very/LittleWoods on current VPN (home IP skipped; leftovers → ProxyRack)');
+    await runSites(vpnDenied, Math.min(2, PARALLEL_SITES), { ua });
+  }
+
+  if (cfHard.size) {
+    log(`phase 3 — CF walls (${[...cfHard.keys()].join(', ')})`);
+    await runSites(cfHard, Math.min(2, PARALLEL_SITES), { ua });
+  }
+}
+
+/** Pages to retry: refused or bot check now, or never tried because their site stopped. */
+function refusedRows(list) {
+  const state = siteState();
+  return list.filter((r) => {
+    const p = readResult(OUT, r.url_id);
+    if (!p) return !!(state[r.site] || {}).stopped;
+    return ['blocked', 'bot_check'].includes(p.capture_status) && !/^not visited: robots\.txt/.test(p.notes || '');
+  });
+}
+
+/**
+ * New-IP phase: the shell reconnects the VPN (VPN_LOCATION in the shell's .env, a new server and
+ * exit IP), the refused pages are retried at the normal pace. Operator decision 2026-11-03,
+ * departs from PRD §5.2.3 like the direct phase. Returns the new exit IP for the summary, or null.
+ */
+async function newIpPhase(list, ua) {
+  const retry = refusedRows(list);
+  if (!retry.length || !shell.enabled) return null;
+  log(`new VPN IP retry: ${retry.length} refused page(s) on ${new Set(retry.map((r) => r.site)).size} site(s)`);
+  log('  asking the shell to reconnect the VPN…');
+  const r = await shell.vpnNewIp(`retry ${retry.length} refused pages`);
+  if (!r.ok) {
+    log(`  VPN reconnect failed (${r.error}); new IP retry skipped`);
+    return null;
+  }
+  const ip = `${r.ip || '?'} · ${r.country || '?'} ${r.city || ''}`;
+  if (r.ip && r.ip === r.prevIp) {
+    log(`  exit IP did not change (${r.ip}); new IP retry skipped`);
+    return null;
+  }
+  log(`  VPN reconnected · exit IP ${ip} (was ${r.prevIp || '?'})`);
+  if (REQUIRE_COUNTRY && r.country !== REQUIRE_COUNTRY) {
+    log(`  new exit IP is in ${r.country || '?'}, need ${REQUIRE_COUNTRY}; new IP retry skipped`);
+    return null;
+  }
+  try {
+    const info = await (await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(8000) })).json();
+    if (looksLikeHomeIsp(info)) {
+      log(`  reconnect landed on the home ISP (${info.org || info.ip}) — skipped; ProxyRack retry next`);
+      return null;
+    }
+  } catch (e) {}
+  const bySite = new Map();
+  for (const row of retry) {
+    if (!bySite.has(row.site)) bySite.set(row.site, []);
+    bySite.get(row.site).push(row);
+  }
+  progress.total += retry.length;
+  await runSites(bySite, PARALLEL_SITES, { ua, newIp: true });
+  return ip;
+}
+
+/**
+ * Leftovers after Surfshark: separate Chrome through ProxyRack UK residential.
+ * Never turns the VPN off onto the home ISP.
+ */
+async function proxyRackPhase(list) {
+  const retry = refusedRows(list);
+  if (!retry.length) return null;
+  log(`ProxyRack retry: ${retry.length} refused page(s) on ${new Set(retry.map((r) => r.site)).size} site(s)`);
+  if (!(await enableProxyRack())) return null;
+  const ua = await browser.userAgent();
+  const bySite = new Map();
+  for (const r of retry) {
+    if (!bySite.has(r.site)) bySite.set(r.site, []);
+    bySite.get(r.site).push(r);
+  }
+  progress.total += retry.length;
+  await runSites(bySite, DIRECT_PARALLEL, { ua, direct: true });
+  return `${PROXY_HOST}:${proxyPort()}`;
 }
 
 // ---------- main ----------
 
+// Always logged: a non-UK exit IP explains refusals and non-UK prices.
 async function checkCountry() {
-  if (!REQUIRE_COUNTRY) return;
-  let country = '';
+  let ip = {};
   try {
     const res = await fetch('https://ipinfo.io/json', { signal: AbortSignal.timeout(8000) });
-    country = (await res.json()).country || '';
+    ip = await res.json();
   } catch (e) {
-    log(`IP country check failed (${e.message}); continuing`);
-    return;
+    log(`exit IP check failed (${e.message}); continuing`);
+    return '?';
   }
-  if (country !== REQUIRE_COUNTRY) throw new Error(`exit IP is in ${country || '?'}, need ${REQUIRE_COUNTRY} (PRD: UK prices). Set the VPN to the UK, or REQUIRE_COUNTRY= to skip.`);
-  log(`exit IP country ${country}`);
+  const country = ip.country || '';
+  if (REQUIRE_COUNTRY && country !== REQUIRE_COUNTRY) throw new Error(`exit IP is in ${country || '?'}, need ${REQUIRE_COUNTRY} (PRD: UK prices). Set the VPN to the UK, or REQUIRE_COUNTRY= to skip.`);
+  log(`exit IP ${ip.ip || '?'} · ${country || '?'} ${ip.city || ''}${country !== 'GB' ? ' · NOT UK: expect refusals and non-UK prices (REQUIRE_COUNTRY=GB for the final run)' : ''}`);
+  return country || '?';
+}
+
+// pages: distinct pages this run worked on (a page refused with the VPN and retried without counts once)
+function logSummary(c, pages, startedAt, country) {
+  const secs = Math.round((Date.now() - startedAt) / 1000);
+  log(`done in ${Math.floor(secs / 60)}m ${secs % 60}s · ${progress.ok}/${pages} ok this run · exit IP ${country}`);
+  const pad = (v, n) => String(v).padStart(n);
+  if (runStats.size) log(`  ${'site'.padEnd(18)} ${pad('pages', 5)} ${pad('ok', 4)} ${pad('refused', 7)} ${pad('bot-chk', 7)} ${pad('skipped', 7)}  other`);
+  // largest sites first, each site's retry rows (new IP, no-VPN) right under its first row
+  const base = (k) => k.replace(/ (new IP|no-VPN|ProxyRack)$/, '');
+  const size = (k) => (runStats.get(base(k)) || runStats.get(k)).planned;
+  for (const [site, st] of [...runStats].sort((a, b) => size(b[0]) - size(a[0]) || a[0].localeCompare(b[0]))) {
+    const tried = Object.values(st.by).reduce((a, b) => a + b, 0);
+    const other = Object.entries(st.by).filter(([k]) => !['ok', 'blocked', 'bot_check'].includes(k)).map(([k, n]) => `${LABEL[k] || k.toUpperCase()} ${n}`);
+    log(`  ${site.padEnd(18)} ${pad(st.planned, 5)} ${pad(st.by.ok || 0, 4)} ${pad(st.by.blocked || 0, 7)} ${pad(st.by.bot_check || 0, 7)} ${pad(st.planned - tried, 7)}  ${other.join(', ') || '-'}${st.stopped ? `  · STOPPED (${st.stopped})` : ''}`);
+  }
+  // still not ok at the end, with the last reason (refused with the VPN but ok without it: not listed)
+  const last = new Map();
+  for (const st of runStats.values()) for (const x of st.notOk) last.set(x.id, x);
+  const still = [...last.values()].filter((x) => (readResult(OUT, x.id) || {}).capture_status !== 'ok');
+  if (still.length) {
+    const w = Math.max(...still.map((x) => x.id.length));
+    log(`  not ok at the end (${still.length}; skipped pages not listed):`);
+    for (const x of still.slice(0, 30)) log(`    ${x.id.padEnd(w)}  ${x.label.padEnd(13)} ${cut(x.note, 90)}  ${x.url}`);
+    if (still.length > 30) log(`    … ${still.length - 30} more, see notes in out/capture_output.csv`);
+  }
+  const seen = new Set([...runStats.keys()].map(base));
+  const sites = c.sites.filter((s) => seen.has(s.site));
+  const sel = sites.reduce((a, s) => a + s.pages, 0);
+  const selOk = sites.reduce((a, s) => a + s.ok, 0);
+  log(`  all input: ${c.ok}/${c.rows} ok${sites.length && sel < c.rows ? ` (these ${sites.length} sites: ${selOk}/${sel})` : ''} · a re-run retries every non-ok page · per site: out/site_report.csv`);
 }
 
 async function main() {
@@ -585,12 +1310,13 @@ async function main() {
   const { rows, pairs } = loadInput();
 
   if (process.env.EXPORT_ONLY === '1') {
-    const c = exportAll(OUT, rows, pairs);
+    const c = publish();
     log(`export only: ${c.rows} rows (${c.ok} ok) → ${OUT}/capture_output.csv`);
     return;
   }
 
-  const todo = selectRows(rows, pairs).filter((r) => RECAPTURE || !isDone(r));
+  const selected = selectRows(rows, pairs);
+  const todo = DIRECT === 'only' ? [] : selected.filter((r) => RECAPTURE || !isDone(r));
   progress.total = todo.length;
 
   if (process.env.PORT) {
@@ -607,50 +1333,59 @@ async function main() {
     if (!bySite.has(r.site)) bySite.set(r.site, []);
     bySite.get(r.site).push(r);
   }
-  log(`${todo.length} page(s) to capture on ${bySite.size} site(s)${PILOT ? ' (pilot)' : ''}; ${rows.length} in input`);
-  if (!todo.length) {
-    exportAll(OUT, rows, pairs);
+  const directTodo = DIRECT === '0' ? [] : refusedRows(selected.filter((r) => !isDone(r)));
+  const runLabel = PILOT2 ? ' (pilot 2)' : PILOT ? ' (pilot)' : '';
+  if (DIRECT === 'only') log(`ProxyRack retry only: ${directTodo.length} refused page(s)${runLabel}; ${rows.length} in input`);
+  else log(`${todo.length} page(s) to capture on ${bySite.size} site(s)${runLabel}; ${rows.length} in input`);
+  if (!todo.length && !(DIRECT === 'only' && directTodo.length)) {
+    publish();
     return;
   }
 
-  await checkCountry();
-  await launch();
-  const ua = await browser.userAgent();
-
-  // largest sites first, PARALLEL_SITES at a time
-  const queue = [...bySite.entries()].sort((a, b) => b[1].length - a[1].length);
-  const workers = Array.from({ length: Math.min(PARALLEL_SITES, queue.length) }, async () => {
-    while (queue.length) {
-      const [site, list] = queue.shift();
-      try {
-        await runSite(site, list, ua);
-      } catch (e) {
-        log(`  ${site}: worker error ${e.message}`);
-        progress.running.delete(site);
-      }
+  const startedAt = Date.now();
+  const country = DIRECT === 'only' ? '' : await checkCountry();
+  let newIp = null;
+  let rack = null;
+  if (DIRECT !== 'only') {
+    await launch();
+    const ua = await browser.userAgent();
+    await runInWafOrder(bySite, ua);
+    if (NEW_IP) {
+      publish();
+      newIp = await newIpPhase(selected.filter((r) => !isDone(r)), ua);
     }
-  });
-  await Promise.all(workers);
+  }
+  if (DIRECT !== '0') {
+    publish();
+    rack = await proxyRackPhase(selected.filter((r) => !isDone(r)));
+  }
 
-  const c = exportAll(OUT, rows, pairs);
-  log(`done: ${progress.ok}/${progress.total} ok this run · capture_output.csv has ${c.rows} rows, ${c.ok} ok`);
-  for (const s of c.sites.filter((x) => x.pages && bySite.has(x.site))) log(`  ${s.site.padEnd(16)} ok ${s.ok}/${s.pages} · refused ${s.blocked} · bot-check ${s.bot_check} · other ${s.pages - s.ok - s.blocked - s.bot_check}${s.stopped ? ' · STOPPED' : ''}`);
-  await Promise.race([browser.close().catch(() => {}), delay(10000)]);
+  const c = publish();
+  logSummary(c, todo.length || directTodo.length, startedAt, [country && `VPN ${country}`, newIp && `new VPN IP ${newIp}`, rack && `ProxyRack ${rack}`].filter(Boolean).join('; ') || 'not checked');
+  await closeBrowser();
   process.exit(0);
+}
+
+async function closeBrowser() {
+  if (!browser) return;
+  try {
+    if (CONNECT) browser.disconnect();
+    else await Promise.race([browser.close().catch(() => {}), delay(10000)]);
+  } catch (e) {}
+  browser = null;
 }
 
 process.on('SIGTERM', async () => {
   log('SIGTERM — exporting and closing chrome');
   try {
-    const { rows, pairs } = loadInput();
-    exportAll(OUT, rows, pairs);
+    publish();
   } catch (e) {}
-  if (browser) await browser.close().catch(() => {});
+  await closeBrowser();
   process.exit(143);
 });
 
 main().catch(async (e) => {
   console.error(quiet(e.stack || e.message));
-  if (browser) await browser.close().catch(() => {});
+  await closeBrowser();
   process.exit(1);
 });

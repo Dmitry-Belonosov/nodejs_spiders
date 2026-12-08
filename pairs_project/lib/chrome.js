@@ -1,6 +1,6 @@
 /**
- * Locate Chrome for Testing. Spiders that passed captcha used this binary, not
- * the everyday Google Chrome.app, so we never fall back to that on Mac.
+ * Locate a Chrome binary. Everyday Google Chrome.app is preferred (run.js);
+ * this module is the Chrome-for-Testing fallback when BROWSER=cft.
  */
 const fs = require('fs');
 const os = require('os');
@@ -67,11 +67,23 @@ function walkForBinary(dir, depth, maxDepth) {
   return null;
 }
 
+const DESKTOP_MAC = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const DESKTOP_LINUX = ['/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium-browser'];
+
+/** Everyday Google Chrome.app when present (preferred over Chrome for Testing for bot walls). */
+function detectDesktopChrome() {
+  if (process.platform === 'darwin' && fs.existsSync(DESKTOP_MAC)) return DESKTOP_MAC;
+  if (process.platform === 'linux') return firstExisting(DESKTOP_LINUX);
+  return null;
+}
+
 function detectChrome() {
   const fromEnv = process.env.CHROME;
-  if (fromEnv && fs.existsSync(fromEnv) && isChromeForTesting(fromEnv)) {
-    return fromEnv;
-  }
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+
+  // Prefer everyday Chrome — sites fingerprint CFT / old builds more aggressively
+  const desktop = detectDesktopChrome();
+  if (desktop) return desktop;
 
   const known = firstExisting(process.platform === 'linux' ? LINUX_CFT : KNOWN_MAC);
   if (known) return known;
@@ -98,4 +110,4 @@ function installHint() {
   );
 }
 
-module.exports = { detectChrome, isChromeForTesting, installHint };
+module.exports = { detectChrome, detectDesktopChrome, isChromeForTesting, installHint };

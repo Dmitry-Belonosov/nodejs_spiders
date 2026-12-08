@@ -18,14 +18,28 @@ const shopifyOriginal = (u) =>
 // Amplience (/i/<Account>/<id>): the original is served when sizing params are removed.
 const amplienceOriginal = (u) => u.replace(/\?.*$/, '');
 
+// Boots Scene7: drop size params so the CDN returns the full image.
+const bootsScene7 = (u) =>
+  /boots\.scene7\.com\/is\/image\//i.test(u) ? u.replace(/\?.*$/, '') + '?fmt=jpg&wid=1200' : u;
+
 const SITES = {
-  AO: {},
+  AO: { cookieReject: ['[data-testid="cookieBanner-decline-btn"]'] }, // "Decline optional cookies"
   Very: {},
   LittleWoods: {},
-  Currys: {},
+  Currys: {
+    upgradeImage: amplienceOriginal, // media.currys.biz/i/currysprod/…?$l-large$ is 600 px
+    price: '.component-product-price .price .value', // the "Currys Recommends" hero has the same price markup
+  },
   JohnLewis: { upgradeImage: amplienceOriginal },
   Argos: { upgradeImage: amplienceOriginal },
   AppWorld: { upgradeImage: shopifyOriginal },
+  Boots: {
+    gallery: '#estore_product_image_widget, #estore_pdp_image, #sceneSevenImageBlock',
+    main: '#estore_product_main, #maincontent, main',
+    upgradeImage: bootsScene7,
+  },
+  SonicDirect: { price: '.product-prices .current-price, .current-price' },
+  ElecDiscount: { main: '#maincontent, .column.main, main', price: '.price-final_price .price, [itemprop="price"]' },
 };
 
 const GENERIC_COOKIE_REJECT = [

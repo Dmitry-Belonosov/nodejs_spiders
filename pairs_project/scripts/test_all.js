@@ -2,8 +2,8 @@
 /** Offline tests: robots, status, field picking, file names (no Chrome, no network). */
 const assert = require('assert/strict');
 const { parseRobots, checkRobots } = require('../lib/robots');
-const { buildFields, classify, nameOverlap, gtinValid, money, boxFromDescription, looksLikeCode } = require('../lib/fields');
-const { fileName } = require('../lib/output');
+const { buildFields, classify, pickProduct, nameOverlap, gtinValid, money, boxFromDescription, looksLikeCode } = require('../lib/fields');
+const { fileName, pageStems } = require('../lib/output');
 const { shopifyOriginal } = require('../lib/sites');
 
 const UA = 'Mozilla/5.0 (Macintosh) Chrome/132.0.0.0 Safari/537.36';
@@ -48,6 +48,9 @@ const tests = [
     assert.equal(fileName('AppDirect:a1/bredon1wh'), 'AppDirect_a1_bredon1wh');
     assert.equal(fileName('AppCity:combi 2.2 flex ch'), 'AppCity_combi_2.2_flex_ch');
     assert.equal(fileName('MarksElectrical:2.2+frblk'), 'MarksElectrical_2.2+frblk');
+    assert.ok(pageStems('AO:mh7m4kn/a').includes('AO_mh7m4kn-a'));
+    assert.equal(pageStems('AO:mh7m4kn/a', 'AO_mh7m4kn-a')[0], 'AO_mh7m4kn-a');
+    assert.equal(pageStems('JohnLewis:114355423')[0], 'JohnLewis_114355423');
   }],
   ['values: money, GTIN check digit, name overlap', () => {
     assert.equal(money('£1,249.00'), '1249');
@@ -89,6 +92,43 @@ const tests = [
     assert.equal(looksLikeCode('LFO7114AU4B'), true);
     assert.equal(looksLikeCode('26800'), true);
   }],
+  ['Currys: retailer code in gtin13 is dropped; dataLayer mpn and the feed barcode are kept', () => {
+    const ld = { '@type': 'Product', name: 'XBOX Wireless Controller (Red) & Twin Docking Station', sku: '10256978', gtin13: '10256978', brand: 'Xbox' };
+    const r = buildFields(raw({
+      h1: 'XBOX Wireless Controller (Red) & Twin Docking Station',
+      mainText: 'XBOX Wireless Controller (Red) & Twin Docking Station',
+      ldNodes: [ld],
+      priceText: '£59.99',
+      dataLayerProducts: [
+        { sku: '381168', id: '10256978', name: 'XBOX Wireless Controller (Red) & Twin Docking Station', ean: [], mpn: '' },
+        { sku: '706991', id: '10220320', name: 'XBOX Wireless Controller - Pulse Red', ean: ['196388518203', '889842707113'], mpn: 'QAU-00021' },
+        { sku: '390301', id: '10263631', name: 'ADX FireStrom Core HS10 Gaming Headset - Black', ean: ['5017416828833'], mpn: 'HS10' },
+      ],
+    }), { ...row, url_id: 'Currys:381168', name_in_feed: 'XBOX Wireless Controller (Red) & Twin Docking Station', model_number_in_feed: '', barcode_in_feed: '196388518203' }, nav);
+    assert.equal(r.fields.gtin_ean, '196388518203');
+    assert.equal(r.fields.retailer_sku, '10256978');
+    assert.equal(r.fields.model_number, 'QAU-00021');
+    assert.match(r.notes.join(), /retailer product code/);
+    assert.doesNotMatch(r.notes.join(), /5017416828833/);
+  }],
+  ['John Lewis: Manufacturer part number (MPN) beats Flix retailer code', () => {
+    const ld = { '@type': 'Product', name: 'Sage Paradice 9 Food Processor, Almond Nougat', sku: '112733673', brand: 'Sage' };
+    const r = buildFields(raw({
+      h1: 'Sage Paradice 9 Food Processor, Almond Nougat',
+      mainText: 'Sage Paradice 9 Food Processor, Almond Nougat',
+      ldNodes: [ld],
+      priceText: '£299',
+      mpnValues: ['112733673'],
+      specs: [
+        ['Manufacturer part number (MPN)', 'SFP638ALM4GUK1', 'table'],
+        ['Model name / number', 'SFP638ALM4GUK1', 'table'],
+        ['Colour', 'Almond Nougat', 'table'],
+      ],
+    }), { ...row, url_id: 'JohnLewis:112733673', name_in_feed: 'Sage Paradice 9 Food Processor Almond Nougat', model_number_in_feed: '', barcode_in_feed: '' }, nav);
+    assert.equal(r.fields.model_number, 'SFP638ALM4GUK1');
+    assert.equal(r.fields.retailer_sku, '112733673');
+    assert.match(r.notes.join(), /ignored retailer code "112733673"/);
+  }],
   ['model from page text only when nothing is labelled', () => {
     const r = buildFields(raw(), row, nav);
     assert.equal(r.fields.model_number, '26800');
@@ -104,7 +144,20 @@ const tests = [
     assert.equal(classify(row, { ...base, finalUrl: 'https://www.johnlewis.com/browse/electricals', title: 'Electricals' }).status, 'redirected_to_other_product');
     assert.equal(classify(row, { ...base, hasProduct: true, h1: 'Tefal Toaster', productName: 'Tefal Toaster' }).status, 'redirected_to_other_product');
     assert.equal(classify(row, { ...base, hasProduct: true, h1: row.name_in_feed, productName: row.name_in_feed, mainText: 'This product is no longer available' }).status, 'product_unavailable');
+    assert.equal(classify(row, { ...base, h1: '', title: 'AO', bodyText: 'Sorry, this product is no longer available' }).status, 'product_unavailable');
+    assert.equal(classify(row, { ...base, h1: row.name_in_feed, productName: row.name_in_feed, price: '705', hasProduct: false }).status, 'ok');
     assert.equal(classify(row, { ...base, hasProduct: true, h1: row.name_in_feed, productName: row.name_in_feed, htmlHint: 'datadome' }).status, 'ok');
+  }],
+  ['Currys: JSON-LD Product with mpn is preferred; JL letter-only MPN kept', () => {
+    const a = { '@type': 'Product', name: 'Sage Bambino', sku: '10280125' };
+    const b = { '@type': 'Product', name: 'Sage Bambino', sku: '10280125', mpn: 'SES500BST4GUK1' };
+    assert.equal(pickProduct([a, b], row.url, []).mpn, 'SES500BST4GUK1');
+    const r = buildFields(raw({
+      h1: 'Dualit Classic Kettle',
+      priceText: '£129',
+      specs: [['Manufacturer part number (MPN)', 'DSHERTKHPC', 'table']],
+    }), { ...row, url_id: 'JohnLewis:113545533', name_in_feed: 'Dualit Classic Kettle', model_number_in_feed: '', barcode_in_feed: '' }, nav);
+    assert.equal(r.fields.model_number, 'DSHERTKHPC');
   }],
   ['images: gallery first, deduped, Shopify originals', () => {
     assert.equal(shopifyOriginal('https://cdn.shopify.com/s/files/1/a/products/tap_800x800.jpg?v=1&width=400'), 'https://cdn.shopify.com/s/files/1/a/products/tap.jpg?v=1');

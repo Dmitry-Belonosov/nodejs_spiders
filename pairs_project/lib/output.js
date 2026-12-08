@@ -15,10 +15,28 @@ const COLUMNS = [
   'html_raw_file', 'html_rendered_file', 'notes',
 ];
 
-const STATUSES = ['ok', 'blocked', 'bot_check', 'not_found', 'product_unavailable', 'redirected_to_other_product', 'error'];
+// not_visited is ours, not the PRD's: a page the run has not opened yet (pilot, or its site stopped)
+const STATUSES = ['ok', 'blocked', 'bot_check', 'not_found', 'product_unavailable', 'redirected_to_other_product', 'error', 'not_visited'];
 
 /** PRD §4.2: url_id with ":" → "_"; other characters unsafe in a file name too ("/" and spaces occur in the input). */
 const fileName = (urlId) => String(urlId).replace(/[^\w.+-]+/g, '_');
+
+/**
+ * Names to try for one page. Pilot 2's file_id turns "/" and "_" in the code into "-".
+ * Older captures used fileName(), so both are accepted on read.
+ */
+function pageStems(urlId, fileId) {
+  const out = [];
+  const add = (n) => {
+    if (n && !out.includes(n)) out.push(n);
+  };
+  add(fileId);
+  add(fileName(urlId));
+  const id = String(urlId == null ? '' : urlId);
+  const i = id.indexOf(':');
+  if (i > 0) add(`${id.slice(0, i)}_${id.slice(i + 1).replace(/[/_]+/g, '-').replace(/[^\w.+-]+/g, '-')}`);
+  return out;
+}
 
 const cell = (v) => {
   const s = v == null ? '' : String(v);
@@ -29,12 +47,15 @@ function writeCsv(file, header, rows) {
   fs.writeFileSync(file, [header.join(','), ...rows.map((r) => header.map((h) => cell(r[h])).join(','))].join('\n') + '\n');
 }
 
-function readResult(outDir, urlId) {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(outDir, 'pages', `${fileName(urlId)}.json`), 'utf8'));
-  } catch (e) {
-    return null;
+function readResult(outDir, urlId, fileId) {
+  for (const stem of pageStems(urlId, fileId)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(outDir, 'pages', `${stem}.json`), 'utf8'));
+      if (!data.file_stem) data.file_stem = stem;
+      return data;
+    } catch (e) {}
   }
+  return null;
 }
 
 function readSiteState(outDir) {
@@ -53,14 +74,14 @@ function placeholder(row, siteState) {
     url: row.url,
     site: row.site,
     page_role: row.page_role,
-    capture_status: st.stopped ? 'blocked' : 'error',
-    notes: st.stopped ? `not attempted: ${st.stopped}` : 'not captured yet',
+    capture_status: 'not_visited',
+    notes: st.stopped ? `not visited: ${st.stopped}` : 'not visited yet',
   };
 }
 
 function exportAll(outDir, rows, pairs) {
   const siteState = readSiteState(outDir);
-  const results = rows.map((r) => readResult(outDir, r.url_id) || placeholder(r, siteState));
+  const results = rows.map((r) => readResult(outDir, r.url_id, r.file_id) || placeholder(r, siteState));
   const csvRows = results.map((r) => Object.fromEntries(COLUMNS.map((c) => [c, r[c] == null ? '' : r[c]])));
   writeCsv(path.join(outDir, 'capture_output.csv'), COLUMNS, csvRows);
   fs.writeFileSync(path.join(outDir, 'capture_output.jsonl'), csvRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
@@ -99,4 +120,18 @@ function exportAll(outDir, rows, pairs) {
   return { rows: results.length, ok: results.filter((r) => r.capture_status === 'ok').length, sites: siteRows };
 }
 
-module.exports = { COLUMNS, STATUSES, fileName, exportAll, readResult, writeCsv };
+/** Pair sheet from pages already on disk. Used for the pilot-2 reference without replacing pairs_side_by_side.csv. */
+function writePairsSheet(outDir, filename, pairs) {
+  if (!pairs || !pairs.length) return;
+  const SIDE = ['capture_status', 'product_name', 'brand', 'price_gbp', 'was_price_gbp', 'in_stock', 'model_number', 'gtin_ean', 'retailer_sku', 'colour', 'selected_variant', 'size_dimensions', 'capacity', 'whats_in_the_box', 'condition', 'main_image', 'image_files', 'screenshot_file', 'final_url', 'notes'];
+  const side = (prefix, r) => {
+    const o = {};
+    for (const k of SIDE) o[`${prefix}${k}`] = k === 'main_image' ? String((r && r.image_files) || '').split(' | ')[0] : r ? r[k] : '';
+    return o;
+  };
+  const refCols = Object.keys(pairs[0]);
+  const out = pairs.map((p) => ({ ...p, ...side('ao_page_', readResult(outDir, p.client_url_id)), ...side('comp_page_', readResult(outDir, p.competitor_url_id)) }));
+  writeCsv(path.join(outDir, filename), [...refCols, ...SIDE.map((k) => `ao_page_${k}`), ...SIDE.map((k) => `comp_page_${k}`)], out);
+}
+
+module.exports = { COLUMNS, STATUSES, fileName, pageStems, exportAll, readResult, writeCsv, writePairsSheet };

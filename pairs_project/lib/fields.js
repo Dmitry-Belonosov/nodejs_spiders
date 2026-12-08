@@ -25,20 +25,35 @@ function pickProduct(nodes, pageUrl, notes) {
       return false;
     }
   };
+  const withMpnFromSiblings = (base) => {
+    if (!base || clean(base.mpn)) return base;
+    const donor = products.find(
+      (p) => clean(p.mpn) && (clean(p.name) === clean(base.name) || (base.sku && clean(p.sku) === clean(base.sku)))
+    );
+    return donor ? { ...base, mpn: donor.mpn, sku: base.sku || donor.sku, gtin13: base.gtin13 || donor.gtin13, gtin: base.gtin || donor.gtin } : base;
+  };
   for (const g of groups) {
     const variants = [].concat(g.hasVariant || []);
     const v = variants.find((x) => x.url && samePage(x.url)) || variants.find((x) => [].concat(x.offers || []).some((o) => o.url && samePage(o.url)));
-    if (v) return { ...g, ...v, brand: v.brand || g.brand, _group: g };
+    if (v) return withMpnFromSiblings({ ...g, ...v, brand: v.brand || g.brand, _group: g });
     if (variants.length) notes.push(`JSON-LD ProductGroup with ${variants.length} variants, none tied to this URL`);
     if (!products.length) return { ...g, _group: g };
   }
   if (products.length > 1) {
+    // Currys: two Product nodes share the name; only one carries mpn — merge that in
     const own = products.find((p) => p.url && samePage(p.url));
-    if (own) return own;
+    if (own) return withMpnFromSiblings(own);
+    const withMpn = products.filter((p) => clean(p.mpn));
+    if (withMpn.length === 1) return withMpn[0];
+    if (withMpn.length > 1) {
+      const names = new Set(withMpn.map((p) => clean(p.name)).filter(Boolean));
+      if (names.size > 1) notes.push(`${products.length} JSON-LD Product blocks; used the first with mpn`);
+      return withMpn[0];
+    }
     const names = new Set(products.map((p) => clean(p.name)).filter(Boolean));
     if (names.size > 1) notes.push(`${products.length} JSON-LD Product blocks; used the first`);
   }
-  return products[0] || null;
+  return withMpnFromSiblings(products[0]) || null;
 }
 
 const ldText = (v) => (v == null ? '' : typeof v === 'object' ? clean(v.name || v['@id'] || '') : clean(v));
@@ -112,9 +127,11 @@ function hwd(specs) {
   return h && w && d ? `H${h} x W${w} x D${d}` : '';
 }
 
+// Prefer a true manufacturer MPN over "Model name / number" (often a marketing name) or Flix mpn (often the retailer's own code on John Lewis).
 const MPN_KEYS = [
-  /^(manufacturer'?s?\s+)?(part|mpn)\s*(number|no\.?|code)?$/i,
+  /^manufacturer'?s?\s+part\s*(number|no\.?|code)?(\s*\(mpn\))?$/i,
   /manufacturer'?s?\s+(part|model)\s*(number|no\.?|code)/i,
+  /^(manufacturer'?s?\s+)?(part|mpn)\s*(number|no\.?|code)?$/i,
   /^mpn$/i,
   /^model\s*(number|no\.?|code|reference|ref\.?)$/i,
   /^model name\s*\/\s*number$/i,
@@ -132,6 +149,11 @@ const CONDITION_KEYS = /^condition$|^product condition$|^grade$/i;
 
 /** A model number is a code: has a digit, at most 3 words ("Mug Press Gift Bundle" is a name). */
 const looksLikeCode = (v) => /\d/.test(v) && clean(v).split(' ').length <= 3 && clean(v).length <= 40;
+/** John Lewis Manufacturer part number can be letters only (e.g. DSHERTKHPC). */
+const looksLikeMpn = (v) => {
+  const c = clean(v);
+  return c.length >= 5 && c.length <= 40 && c.split(' ').length <= 3 && /[A-Z]/i.test(c) && /^[A-Z0-9][A-Z0-9._/-]*$/i.test(c);
+};
 
 /** Lines under a "Contents:" / "What's in the box:" heading inside a description. */
 function boxFromDescription(text) {
@@ -187,8 +209,20 @@ function samePath(a, b) {
 function classify(row, page) {
   const http = page.httpStatus || 0;
   const head = `${page.title} ${page.h1} ${page.bodyText.slice(0, 1500)}`;
-  const looksLikeProduct = page.hasProduct || (!!page.h1 && !!page.price);
+  const top = `${page.h1} ${(page.mainText || '').slice(0, 3000)} ${page.bodyText.slice(0, 1500)}`;
+  // H1 + price, JSON-LD Product, or a named product with a price (SonicDirect call-for-price still has og:price)
+  const looksLikeProduct = page.hasProduct || (!!page.h1 && !!page.price) || (!!page.productName && !!page.price) || (!!page.h1 && !!page.hasSpecs);
   if (/^chrome-error:/.test(page.finalUrl || '')) return { status: 'error', why: 'page did not load (browser error page)' };
+  // JoyBuy (and similar) login walls are not "another product" — keep as error so the next pass retries
+  try {
+    if (/\/login\b/i.test(new URL(page.finalUrl || '').pathname)) {
+      return { status: 'error', why: 'login wall' };
+    }
+  } catch (e) {}
+  // Discontinued before "no product found": AO puts "no longer available" in H1/body even when main was filtered
+  if (UNAVAILABLE.test(`${page.h1} ${page.title} ${page.bodyText.slice(0, 2000)}`)) {
+    return { status: 'product_unavailable', why: `page says "${((`${page.h1} ${page.title} ${page.bodyText}`).match(UNAVAILABLE) || [''])[0]}"` };
+  }
   // Cloudflare firewall page: a block, there is no check to pass
   if (!looksLikeProduct && /you have been blocked|attention required.*cloudflare/i.test(head)) return { status: 'blocked', why: 'Cloudflare block page ("Sorry, you have been blocked")' };
   if (!looksLikeProduct && BOT.test(`${head} ${page.htmlHint || ''}`)) return { status: 'bot_check', why: 'challenge page shown' };
@@ -203,7 +237,6 @@ function classify(row, page) {
   if (looksLikeProduct && overlap < 0.35 && !page.modelOnPage) {
     return { status: 'redirected_to_other_product', why: `page shows "${clean(page.productName || page.h1).slice(0, 80)}" (name overlap ${overlap.toFixed(2)} with feed)${moved ? `, redirected to ${page.finalUrl}` : ''}` };
   }
-  const top = `${page.h1} ${(page.mainText || '').slice(0, 3000)}`;
   if (UNAVAILABLE.test(top)) return { status: 'product_unavailable', why: `page says "${(top.match(UNAVAILABLE) || [''])[0]}"` };
   if (!looksLikeProduct) return { status: 'error', why: 'no product found on the page' };
   return { status: 'ok', why: moved ? `redirected to ${page.finalUrl} (same product)` : '' };
@@ -224,26 +257,70 @@ function buildFields(raw, row, nav, upgradeImage = (u) => u) {
   const specs = specMap(raw.specs || []);
   const pageText = `${raw.h1} ${raw.mainText}`;
 
-  // model number: JSON-LD mpn → spec table → feed model seen on the page
+  // model number: Manufacturer part number (MPN) spec first, then JSON-LD / other specs.
+  // Flix / page "mpn" on John Lewis is often the retailer's own sku — keep it only if nothing better exists.
+  const layer = Array.isArray(raw.dataLayerProducts) ? raw.dataLayerProducts : [];
+  const pageCode = String(row.url_id || '').split(':').slice(1).join(':');
+  const pageItem = layer.find((it) => it && norm(it.sku) === norm(pageCode)) || null;
+  let skuEarly = clean((p && (p.sku || p.productID)) || md.sku || md.productID || specFind(specs, SKU_KEYS));
+  const ourCode = String(row.url_id || '').replace(/^[^:]*:/, '');
+  if (!skuEarly && ourCode && norm(ourCode).length >= 4 && (norm(pageText).includes(norm(ourCode)) || norm(raw.url || '').includes(norm(ourCode)))) skuEarly = ourCode;
+  const shownCodeEarly = pageText.match(/\b(?:product|item|catalogue) (?:code|number|no\.?)\s*:\s*([A-Z0-9][A-Z0-9-]{3,})\b/i);
+  if (!skuEarly && shownCodeEarly) skuEarly = shownCodeEarly[1];
+  const retailerModelCodes = new Set(
+    [pageCode, skuEarly, pageItem && pageItem.sku, pageItem && pageItem.id, p && p.sku, p && p.productID]
+      .map((v) => norm(v))
+      .filter((v) => v.length >= 4)
+  );
+  const isRetailerModel = (v) => retailerModelCodes.has(norm(v));
+
+  // Order of trust (PRD): JSON-LD → Manufacturer part number (MPN) → other specs → visible / dataLayer.
+  // Flix "mpn" on John Lewis is often the retailer's own sku; those are dropped below.
   const modelCands = [];
   if (p && p.mpn) modelCands.push(['JSON-LD mpn', clean(p.mpn)]);
   if (md.mpn) modelCands.push(['microdata mpn', md.mpn]);
   for (const re of MPN_KEYS) {
-    for (const [k, v] of Object.entries(specs)) if (re.test(k) && looksLikeCode(modelPart(k, v))) modelCands.push([`spec "${k}"`, modelPart(k, v)]);
+    for (const [k, v] of Object.entries(specs)) {
+      if (!re.test(k)) continue;
+      const part = modelPart(k, v);
+      if (looksLikeCode(part) || (/manufacturer/i.test(k) && looksLikeMpn(part))) modelCands.push([`spec "${k}"`, part]);
+    }
   }
+  if (pageItem && pageItem.mpn) modelCands.push(['dataLayer mpn', clean(pageItem.mpn)]);
+  const mpnText = pageText.match(/\b(?:mpn|manufacturer(?:'s)? part(?: number)?)\s*[:#]\s*([A-Z0-9][A-Z0-9./-]{2,39})/i);
+  if (mpnText) modelCands.push(['visible MPN', mpnText[1]]);
+  if (!(pageItem && pageItem.mpn) && raw.h1) {
+    let best = null;
+    for (const it of layer) {
+      if (!it || !it.mpn || !it.name || (pageItem && norm(it.sku) === norm(pageItem.sku))) continue;
+      const ov = nameOverlap(it.name, raw.h1);
+      if (ov >= 0.5 && (!best || ov > best.ov)) best = { ov, it };
+    }
+    if (best) modelCands.push([`dataLayer mpn (${clean(best.it.name).slice(0, 40)})`, clean(best.it.mpn)]);
+  }
+  for (const v of raw.mpnValues || []) if (v) modelCands.push(['page mpn', clean(v)]);
   if (p && p.model && looksLikeCode(ldText(p.model))) modelCands.push(['JSON-LD model', ldText(p.model)]);
   const feedModel = /^(none|null|nan|n\/a|-)$/i.test(clean(row.model_number_in_feed)) ? '' : clean(row.model_number_in_feed);
   const barcodeInModel = [];
+  const retailerModels = [];
   const okModels = modelCands.filter(([src, v]) => {
     if (gtinValid(v) && /^\d+$/.test(v.replace(/\s/g, ''))) {
       barcodeInModel.push([src, v]);
       return false;
     }
+    if (isRetailerModel(v)) {
+      retailerModels.push([src, v]);
+      return false;
+    }
     return norm(v).length >= 3 && !/^0+$/.test(norm(v));
   });
-  for (const [src, v] of modelCands) if (!okModels.some(([s2]) => s2 === src) && !barcodeInModel.some(([s2]) => s2 === src)) notes.push(`model_number: ignored placeholder "${v}" (${src})`);
+  for (const [src, v] of retailerModels) notes.push(`model_number: ignored retailer code "${v}" (${src})`);
+  for (const [src, v] of modelCands) if (!okModels.some(([s2]) => s2 === src) && !barcodeInModel.some(([s2]) => s2 === src) && !retailerModels.some(([s2]) => s2 === src)) notes.push(`model_number: ignored placeholder "${v}" (${src})`);
   modelCands.length = 0;
   modelCands.push(...okModels);
+  // Within the remaining values, prefer Manufacturer part number (MPN) over a generic "Model name / number".
+  const modelRank = (src) => (/JSON-LD mpn|microdata mpn/i.test(src) ? 0 : /spec "manufacturer/i.test(src) ? 1 : /spec "/i.test(src) ? 2 : /visible MPN|dataLayer mpn/i.test(src) ? 3 : 4);
+  modelCands.sort((a, b) => modelRank(a[0]) - modelRank(b[0]));
   // the retailer's SKU is sometimes the manufacturer code itself (AO); use it when it is the feed's model number
   const ldSku = clean((p && p.sku) || specFind(specs, /^sku$/i));
   if (feedModel && ldSku && norm(ldSku) === norm(feedModel) && !modelCands.some(([, v]) => norm(v) === norm(feedModel))) modelCands.push(['SKU = feed model', ldSku]);
@@ -257,39 +334,84 @@ function buildFields(raw, row, nav, upgradeImage = (u) => u) {
   const distinctModels = [...new Map(modelCands.filter(([, v]) => v).map(([s, v]) => [norm(v), `${v} (${s})`])).values()];
   if (distinctModels.length > 1) notes.push(`model numbers differ: ${distinctModels.join(' vs ')}`);
 
-  // GTIN: JSON-LD → microdata → spec
+  let sku = skuEarly;
+  // John Lewis: "Product code: 56891528" in the description, no structured SKU
+  const shownCode = shownCodeEarly;
+  if (!sku && shownCode) sku = shownCode[1];
+
+  // GTIN: JSON-LD → dataLayer ean → microdata → spec. A code that is the retailer's own sku is not a barcode
+  // (Currys puts its product id in gtin13; 10256978 happens to pass the GTIN-8 check).
   const gtinCands = [];
   if (p) for (const k of ['gtin13', 'gtin', 'gtin12', 'gtin14', 'gtin8', 'ean']) if (p[k]) gtinCands.push([`JSON-LD ${k}`, clean(p[k])]);
+  const ownDigits = new Set([sku, pageItem && pageItem.id, pageItem && pageItem.sku, ourCode].map((v) => String(v || '').replace(/\D/g, '')).filter((v) => v.length >= 5));
+  const isRetailerCode = (v) => ownDigits.has(String(v || '').replace(/\D/g, ''));
+  const pushEans = (src, list) => {
+    for (const v of list || []) if (v && !isRetailerCode(v)) gtinCands.push([src, clean(v)]);
+  };
+  if (pageItem && pageItem.ean && pageItem.ean.length) pushEans('dataLayer ean', pageItem.ean);
+  else if (raw.h1) {
+    // Bundle pages leave ean on the included products. Use the line that carries the feed barcode,
+    // otherwise the closest name. Other colours and cross-sells stay out.
+    const hits = [];
+    for (const it of layer) {
+      if (!it || !it.ean || !it.ean.length || !it.name || (pageItem && norm(it.sku) === norm(pageItem.sku))) continue;
+      const ov = nameOverlap(it.name, raw.h1);
+      if (ov >= 0.5) hits.push({ ov, it });
+    }
+    const feedDigits = clean(row.barcode_in_feed).replace(/\D/g, '').replace(/^0+/, '');
+    const ownsFeed = (it) => feedDigits && it.ean.some((v) => String(v).replace(/\D/g, '').replace(/^0+/, '') === feedDigits);
+    const top = hits.reduce((m, h) => Math.max(m, h.ov), 0);
+    const chosen = hits.filter((h) => (feedDigits ? ownsFeed(h.it) : h.ov === top));
+    const use = chosen.length ? chosen : hits.filter((h) => h.ov === top);
+    for (const h of use) pushEans(`dataLayer ean (${clean(h.it.name).slice(0, 40)})`, h.it.ean);
+  }
   for (const k of ['gtin13', 'gtin', 'gtin12', 'gtin14', 'gtin8']) if (md[k]) gtinCands.push([`microdata ${k}`, md[k]]);
   for (const [k, v] of Object.entries(specs)) if (GTIN_KEYS.test(k)) gtinCands.push([`spec "${k}"`, clean(v)]);
   for (const [src, v] of barcodeInModel) {
     gtinCands.push([`${src} (a barcode)`, v.replace(/\s/g, '')]);
     notes.push(`barcode found in the model field: ${v} (${src})`);
   }
-  const gtin = (gtinCands.find(([, v]) => gtinValid(v)) || ['', ''])[1].replace(/\s/g, '');
-  const badGtins = gtinCands.filter(([, v]) => !gtinValid(v));
+  const retailerGtins = gtinCands.filter(([, v]) => isRetailerCode(v));
+  if (retailerGtins.length) notes.push(`not a barcode (retailer product code), ignored: ${retailerGtins.map(([src, v]) => `${v} (${src})`).join(', ')}`);
+  const badGtins = gtinCands.filter(([, v]) => !gtinValid(v) && !isRetailerCode(v));
   if (badGtins.length) notes.push(`not a valid barcode, ignored: ${badGtins.map(([src, v]) => `${v} (${src})`).join(', ')}`);
-  const distinctGtins = [...new Set(gtinCands.map(([, v]) => v.replace(/\D/g, '').replace(/^0+/, '')).filter(Boolean))];
-  if (distinctGtins.length > 1) notes.push(`barcodes differ: ${gtinCands.map(([s, v]) => `${v} (${s})`).join(' vs ')}`);
-
-  let sku = clean((p && (p.sku || p.productID)) || md.sku || md.productID || specFind(specs, SKU_KEYS));
-  const ourCode = String(row.url_id || '').replace(/^[^:]*:/, '');
-  if (!sku && ourCode && norm(ourCode).length >= 4 && (norm(pageText).includes(norm(ourCode)) || norm(raw.url || '').includes(norm(ourCode)))) sku = ourCode;
+  const goodGtins = gtinCands.filter(([, v]) => gtinValid(v) && !isRetailerCode(v));
+  const feedBarcode = clean(row.barcode_in_feed).replace(/\D/g, '');
+  const feedHit = feedBarcode && goodGtins.find(([, v]) => v.replace(/\D/g, '').replace(/^0+/, '') === feedBarcode.replace(/^0+/, ''));
+  const gtin = ((feedHit || goodGtins[0] || ['', ''])[1] || '').replace(/\s/g, '');
+  const distinctGtins = [...new Set(goodGtins.map(([, v]) => v.replace(/\D/g, '').replace(/^0+/, '')).filter(Boolean))];
+  if (distinctGtins.length > 1) notes.push(`barcodes differ: ${goodGtins.map(([s, v]) => `${v} (${s})`).join(' vs ')}`);
 
   // price: JSON-LD offer → microdata/meta → visible price
   const ldPrice = offer ? money(offer.price != null ? offer.price : offer.priceSpecification && offer.priceSpecification.price) : '';
   const visPrice = money(raw.priceText);
-  const price = ldPrice || money(md.price) || money(meta['product:price:amount']) || visPrice;
+  const price = ldPrice || money(md.price) || money(meta['product:price:amount']) || money(meta['og:price:amount']) || visPrice;
   if (ldPrice && visPrice && Math.abs(parseFloat(ldPrice) - parseFloat(visPrice)) > 0.009) notes.push(`price differs: JSON-LD ${ldPrice} vs shown ${visPrice}`);
   if (offer && offer.priceCurrency && offer.priceCurrency !== 'GBP') notes.push(`price currency ${offer.priceCurrency}`);
   let wasPrice = money(raw.wasPriceText);
   if (wasPrice && price && parseFloat(wasPrice) <= parseFloat(price)) wasPrice = '';
+  const rrp = money(raw.rrpText);
+  if (rrp && rrp !== wasPrice) notes.push(`RRP £${rrp} shown (a reference price, not a was price)`);
 
   const avail = clean((offer && offer.availability) || md.availability || meta['product:availability'] || '');
-  const inStock = /InStock|LimitedAvailability|OnlineOnly|PreOrder|in stock/i.test(avail) ? 'yes' : /OutOfStock|SoldOut|Discontinued|out of stock/i.test(avail) ? 'no' : 'unknown';
+  let inStock = /InStock|LimitedAvailability|OnlineOnly|PreOrder|in stock/i.test(avail) ? 'yes' : /OutOfStock|SoldOut|Discontinued|out of stock/i.test(avail) ? 'no' : 'unknown';
+  if (inStock === 'unknown' && UNAVAILABLE.test(`${raw.h1} ${raw.title} ${raw.bodyText || ''}`)) inStock = 'no';
 
-  const name = clean((p && p.name) || raw.h1 || meta['og:title'] || md.name);
-  if (p && p.name && raw.h1 && nameOverlap(p.name, raw.h1) < 0.5) notes.push(`H1 differs from JSON-LD name: "${clean(raw.h1).slice(0, 80)}"`);
+  // AO unavailable PDPs put "Sorry, this product is no longer available" in H1 — prefer the real title
+  const SORRY_NAME = /sorry|no longer available|page not found|doesn'?t exist|^unavailable$/i;
+  const headingName = (Array.isArray(raw.productHeadings) ? raw.productHeadings : []).map(clean).find((t) => t && !SORRY_NAME.test(t)) || '';
+  const titleName = clean(raw.title || '').replace(/\s*[|\u2013\-]\s*(AO|ao\.com).*$/i, '').trim();
+  let name = clean((p && p.name) || '');
+  if (!name || SORRY_NAME.test(name)) {
+    const h1 = clean(raw.h1);
+    if (h1 && !SORRY_NAME.test(h1)) name = h1;
+    else if (headingName) name = headingName;
+    else if (titleName && !SORRY_NAME.test(titleName)) name = titleName;
+    else name = h1 || titleName || clean(meta['og:title'] || md.name);
+  }
+  if (p && p.name && raw.h1 && nameOverlap(p.name, raw.h1) < 0.5 && !SORRY_NAME.test(raw.h1 || '')) {
+    notes.push(`H1 differs from JSON-LD name: "${clean(raw.h1).slice(0, 80)}"`);
+  }
   const brand = clean(ldText(p && p.brand) || md.brand || specFind(specs, /^brand$|^manufacturer$/i));
 
   const selectedVariant = (raw.selected || []).map(([k, v]) => (k ? `${k}: ${v}` : v)).join(' | ');
@@ -310,7 +432,7 @@ function buildFields(raw, row, nav, upgradeImage = (u) => u) {
   // images: gallery order (what the shopper sees first), JSON-LD images added after; largest size
   const seen = new Set();
   const images = [];
-  for (const u of [...(raw.images || []), ...ldImages(p), meta['og:image']].filter(Boolean)) {
+  for (const u of [...(raw.images || []), ...ldImages(p), md.image, meta['og:image']].filter(Boolean)) {
     let abs;
     try {
       abs = upgradeImage(new URL(u, raw.url || nav.finalUrl).href);
@@ -359,12 +481,15 @@ function buildFields(raw, row, nav, upgradeImage = (u) => u) {
     bodyText: raw.bodyText || '',
     mainText: raw.mainText || '',
     hasProduct: !!p,
+    hasSpecs: Object.keys(specs).length > 0,
     price,
     productName: name,
     modelOnPage,
     htmlHint: nav.htmlHint || '',
   });
+  // Still return every field we could read — unavailable / 404 is a status, not an empty capture
+  if (verdict.status === 'product_unavailable' && fields.in_stock === 'unknown') fields.in_stock = 'no';
   return { fields, images, notes, ...verdict };
 }
 
-module.exports = { buildFields, classify, nameOverlap, gtinValid, money, specMap, pickProduct, boxFromDescription, looksLikeCode };
+module.exports = { buildFields, classify, nameOverlap, gtinValid, money, specMap, pickProduct, boxFromDescription, looksLikeCode, looksLikeMpn };

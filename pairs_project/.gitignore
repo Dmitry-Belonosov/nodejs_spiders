@@ -4,3 +4,4 @@ input/*
 !input/README.md
 .env
 .chrome-profile/
+.chrome-proxyrack/

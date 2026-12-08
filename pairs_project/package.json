@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node run.js",
     "pilot": "PILOT=1 node run.js",
+    "pilot2": "PILOT2=1 node run.js",
     "export": "EXPORT_ONLY=1 node run.js",
     "test": "node scripts/test_all.js"
   }
