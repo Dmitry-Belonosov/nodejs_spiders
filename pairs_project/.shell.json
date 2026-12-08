@@ -1,0 +1,17 @@
+{
+  "env": {
+    "HEADLESS": "0",
+    "BROWSER": "chrome",
+    "CONNECT": "9222",
+    "CHALLENGES": "solve",
+    "PARALLEL_SITES": "2",
+    "PAGE_GAP_MS": "5000",
+    "SITE_STOP_AFTER": "0",
+    "NEW_IP": "1",
+    "DIRECT": "auto",
+    "LLM_CHALLENGE": "1",
+    "LLM_CAPTCHA": "1"
+  },
+  "profileGlobs": [],
+  "statusPath": "/status"
+}

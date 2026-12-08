@@ -1,0 +1,15 @@
+{
+  "name": "pairs-project",
+  "private": true,
+  "description": "AO potential matches: capture both product pages of each pair (fields, images, screenshot, raw + rendered HTML) for approval",
+  "dependencies": {
+    "puppeteer-core": "^24.43.1"
+  },
+  "scripts": {
+    "start": "node run.js",
+    "pilot": "PILOT=1 node run.js",
+    "pilot2": "PILOT2=1 node run.js",
+    "export": "EXPORT_ONLY=1 node run.js",
+    "test": "node scripts/test_all.js"
+  }
+}
